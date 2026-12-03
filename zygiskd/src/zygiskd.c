@@ -178,7 +178,11 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
     close(companion_fd);
 
     int status = 0;
-    if (TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)) == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    pid_t wret;
+    do {
+      wret = waitpid(pid, &status, 0);
+    } while (wret == -1 && errno == EINTR);
+    if (wret == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
       LOGE("Companion fork helper exited with status %d", status);
 
       close(daemon_fd);

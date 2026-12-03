@@ -359,6 +359,7 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
   return res;
 }
 
+static bool can_hook_jni = false;
 static void initialize_jni_hook(void);
 static void unhook_strdup(void);
 
@@ -395,7 +396,6 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
 
 #undef DCL_HOOK_FUNC
 
-static bool can_hook_jni = false;
 static jint MODIFIER_NATIVE = 0;
 static jmethodID member_getModifiers = NULL;
 

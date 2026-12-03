@@ -58,7 +58,10 @@ static bool write_attr_file(const char *path, const char *context) {
 
   const char *data = context ? context : "";
   size_t len = context ? strlen(context) : 0;
-  ssize_t ret = TEMP_FAILURE_RETRY(write(fd, data, len));
+  ssize_t ret;
+  do {
+    ret = write(fd, data, len);
+  } while (ret == -1 && errno == EINTR);
   int saved_errno = errno;
   close(fd);
   errno = saved_errno;
@@ -95,7 +98,11 @@ void unix_datagram_sendto(const char *restrict path, const void *restrict buf, s
   }
 
   socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)n + 1);
-  if (TEMP_FAILURE_RETRY(sendto(socket_fd, buf, len, MSG_NOSIGNAL, (struct sockaddr *)&addr, addr_len)) == -1) {
+  ssize_t sret;
+  do {
+    sret = sendto(socket_fd, buf, len, MSG_NOSIGNAL, (struct sockaddr *)&addr, addr_len);
+  } while (sret == -1 && errno == EINTR);
+  if (sret == -1) {
     LOGE("sendto: %s", strerror(errno));
   }
 
@@ -159,7 +166,10 @@ static ssize_t write_full(int fd, const void *buf, size_t len) {
   size_t total = 0;
 
   while (total < len) {
-    ssize_t n = TEMP_FAILURE_RETRY(write(fd, p + total, len - total));
+    ssize_t n;
+    do {
+      n = write(fd, p + total, len - total);
+    } while (n == -1 && errno == EINTR);
     if (n <= 0) return -1;
 
     total += (size_t)n;
@@ -173,7 +183,10 @@ static ssize_t read_full(int fd, void *buf, size_t len) {
   size_t total = 0;
 
   while (total < len) {
-    ssize_t n = TEMP_FAILURE_RETRY(read(fd, p + total, len - total));
+    ssize_t n;
+    do {
+      n = read(fd, p + total, len - total);
+    } while (n == -1 && errno == EINTR);
     if (n < 0) return -1;
     if (n == 0) break;
 
@@ -208,7 +221,10 @@ ssize_t write_fd(int fd, int sendfd) {
 
   memcpy(CMSG_DATA(cmsg), &sendfd, sizeof(int));
 
-  ssize_t ret = TEMP_FAILURE_RETRY(sendmsg(fd, &msg, MSG_NOSIGNAL));
+  ssize_t ret;
+  do {
+    ret = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  } while (ret == -1 && errno == EINTR);
   if (ret == -1) {
     LOGE("sendmsg: %s", strerror(errno));
 
@@ -235,7 +251,10 @@ int read_fd(int fd) {
     .msg_controllen = sizeof(cmsgbuf)
   };
 
-  ssize_t ret = TEMP_FAILURE_RETRY(recvmsg(fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC));
+  ssize_t ret;
+  do {
+    ret = recvmsg(fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+  } while (ret == -1 && errno == EINTR);
   if (ret <= 0) {
     if (ret == -1) LOGE("recvmsg: %s", strerror(errno));
 
@@ -634,6 +653,7 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state) {
   close(socket_child);
 
   int ns_fd = -1;
+  pid_t wret = -1;
   uint8_t has_succeeded = 0;
   if (read_uint8_t(socket_parent, &has_succeeded) != (ssize_t)sizeof(uint8_t)) {
     LOGE("Failed to read from socket_parent: %s", strerror(errno));
@@ -667,7 +687,10 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state) {
   close(socket_parent);
   socket_parent = -1;
 
-  if (TEMP_FAILURE_RETRY(waitpid(fork_pid, NULL, 0)) == -1) {
+  do {
+    wret = waitpid(fork_pid, NULL, 0);
+  } while (wret == -1 && errno == EINTR);
+  if (wret == -1) {
     LOGE("waitpid: %s", strerror(errno));
 
     close(ns_fd);
@@ -683,7 +706,9 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state) {
 fail_parent:
   if (ns_fd != -1) close(ns_fd);
   if (socket_parent != -1) close(socket_parent);
-  TEMP_FAILURE_RETRY(waitpid(fork_pid, NULL, 0));
+  do {
+    wret = waitpid(fork_pid, NULL, 0);
+  } while (wret == -1 && errno == EINTR);
 
   return -1;
 }
