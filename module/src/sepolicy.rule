@@ -12,13 +12,13 @@ allow zygote ksu dir search
 allow zygote ksu {lnk_file file} read
 
 allow zygote adb_data_file dir search
-allow zygote adb_data_file file {read open getattr map execute}
+allow zygote adb_data_file file *
 allow zygote proc file {read open}
 allow zygote nsfs file {read open}
 allow zygote zygote process execmem
 allow system_server system_server process execmem
-allow zygote tmpfs file {read write open getattr setattr append map execute ioctl lock}
-allow zygote appdomain_tmpfs file {read write open getattr setattr append map execute ioctl lock}
+allow zygote tmpfs file *
+allow zygote appdomain_tmpfs file *
 
 # INFO: Needed for Tango Zygote
 allow zygote system_lib_file file execmod

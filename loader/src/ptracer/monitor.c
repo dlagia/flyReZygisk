@@ -1006,7 +1006,11 @@ static bool update_status(const char *message) {
     }
     case STOPPING:
     case STOPPED: {
-      append_fmt(status_text, sizeof(status_text), &pos, "⛔");
+      if (monitor_stop_reason && strcmp(monitor_stop_reason, "auto-detached after injection") == 0) {
+        append_fmt(status_text, sizeof(status_text), &pos, "✅ (stealth)");
+      } else {
+        append_fmt(status_text, sizeof(status_text), &pos, "⛔");
+      }
       break;
     }
     case EXITING: {

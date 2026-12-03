@@ -635,7 +635,7 @@ static void initialize_jni_hook(void) {
       struct map_entry *map = &maps->maps[i];
       if (!map->path || !strstr(map->path, "/libnativehelper.so")) continue;
 
-      void *handle = dlopen(map->path, RTLD_LAZY | RTLD_NOLOAD);
+      void *handle = dlopen(map->path, RTLD_LAZY);
       if (!handle) {
         LOGE("Failed to dlopen %s: %s", map->path, dlerror());
 

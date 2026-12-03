@@ -775,8 +775,9 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
     return false;
   }
 
-  /* INFO: Loop till linker changes the value (resolves the symbol) */
-  for (int steps = 0; steps < 8192; steps++) {
+  /* INFO: Loop till linker changes the value (resolves the symbol).
+           wait_for_ptrace_syscall_stop returns false if the tracee dies or stops unexpectedly. */
+  while (1) {
     uintptr_t current_value = 0;
     if (read_proc(pid, *out_libc_init_got_slot, &current_value, sizeof(current_value)) != sizeof(current_value)) {
       LOGE("Failed to read current value of __libc_init GOT slot at 0x%" PRIxPTR, *out_libc_init_got_slot);
@@ -807,9 +808,6 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
       return false;
     }
   }
-
-  LOGE("Timed out waiting for linker to resolve __libc_init for pid %d", pid);
-  return false;
 }
 
 bool ptrace_poke_uintptr(pid_t pid, uintptr_t addr, uintptr_t value) {
