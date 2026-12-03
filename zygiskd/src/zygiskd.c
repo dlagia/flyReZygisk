@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <linux/limits.h>
@@ -42,8 +43,7 @@ struct rzd_info_payload {
 #define TMP_PATH "/data/adb/rezygisk"
 #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
 #define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
-#define ZYGISKD_FILE PATH_MODULES_DIR "/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
-#define ZYGISKD_PATH "/data/adb/modules/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
+#define ZYGISKD_PATH PATH_MODULES_DIR "/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
 
 #ifdef __aarch64__
   #define ARCH_STR "arm64-v8a"
@@ -57,6 +57,18 @@ struct rzd_info_payload {
   #error "Unsupported architecture"
   #define ARCH_STR "unknown"
 #endif
+
+static void free_modules(struct Context *restrict context) {
+  for (size_t i = 0; i < context->len; i++) {
+    free(context->modules[i].name);
+    if (context->modules[i].companion >= 0) close(context->modules[i].companion);
+    if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
+  }
+
+  free(context->modules);
+  context->modules = NULL;
+  context->len = 0;
+}
 
 /* WARNING: Dynamic memory based */
 static void load_modules(struct Context *restrict context) {
@@ -74,17 +86,24 @@ static void load_modules(struct Context *restrict context) {
 
   struct dirent *entry;
   while ((entry = readdir(dir)) != NULL) {
-    if (entry->d_type != DT_DIR) continue; /* INFO: Only directories */
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 || strcmp(entry->d_name, "rezygisk") == 0) continue;
+
+    if (entry->d_type != DT_DIR) {
+      if (entry->d_type != DT_UNKNOWN) continue;
+      char dir_path[PATH_MAX];
+      snprintf(dir_path, sizeof(dir_path), "%s/%s", PATH_MODULES_DIR, entry->d_name);
+      struct stat st;
+      if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+    }
 
     char *name = entry->d_name;
     char so_path[PATH_MAX];
-    snprintf(so_path, PATH_MAX, "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", name);
+    snprintf(so_path, sizeof(so_path), PATH_MODULES_DIR "/%s/zygisk/" ARCH_STR ".so", name);
 
     if (access(so_path, R_OK) == -1) continue;
 
     char disabled[PATH_MAX];
-    snprintf(disabled, PATH_MAX, "/data/adb/modules/%s/disable", name);
+    snprintf(disabled, sizeof(disabled), PATH_MODULES_DIR "/%s/disable", name);
 
     if (access(disabled, F_OK) == 0) continue;
 
@@ -100,17 +119,7 @@ static void load_modules(struct Context *restrict context) {
       LOGE("Failed reallocating memory for modules.");
 
       close(lib_fd);
-
-      for (size_t i = 0; i < context->len; i++) {
-        free(context->modules[i].name);
-        if (context->modules[i].companion >= 0) close(context->modules[i].companion);
-        if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
-      }
-
-      free(context->modules);
-      context->modules = NULL;
-      context->len = 0;
-
+      free_modules(context);
       closedir(dir);
 
       return;
@@ -122,17 +131,7 @@ static void load_modules(struct Context *restrict context) {
       LOGE("Failed to strdup for the module \"%s\": %s", name, strerror(errno));
 
       close(lib_fd);
-
-      for (size_t i = 0; i < context->len; i++) {
-        free(context->modules[i].name);
-        if (context->modules[i].companion >= 0) close(context->modules[i].companion);
-        if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
-      }
-
-      free(context->modules);
-      context->modules = NULL;
-      context->len = 0;
-
+      free_modules(context);
       closedir(dir);
 
       return;
@@ -146,25 +145,17 @@ static void load_modules(struct Context *restrict context) {
   closedir(dir);
 }
 
-static void free_modules(struct Context *restrict context) {
-  for (size_t i = 0; i < context->len; i++) {
-    free(context->modules[i].name);
-    if (context->modules[i].companion >= 0) close(context->modules[i].companion);
-    if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
-  }
-
-  free(context->modules);
-}
-
 static int create_daemon_socket(void) {
   set_socket_create_context("u:r:zygote:s0");
+  int fd = unix_listener_from_path(PATH_CP_NAME);
+  set_socket_create_context(NULL);
 
-  return unix_listener_from_path(PATH_CP_NAME);
+  return fd;
 }
 
 static int spawn_companion(char *restrict argv[], char *restrict name, int lib_fd) {
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == -1) {
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == -1) {
     LOGE("Failed creating socket pair.");
 
     return -1;
@@ -187,10 +178,8 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
     close(companion_fd);
 
     int status = 0;
-    waitpid(pid, &status, 0);
-
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-      LOGE("Exited with status %d", status);
+    if (TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)) == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      LOGE("Companion fork helper exited with status %d", status);
 
       close(daemon_fd);
 
@@ -215,7 +204,7 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
 
     uint8_t response = 0;
     ssize_t ret = read_uint8_t(daemon_fd, &response);
-    if (ret <= 0) {
+    if (ret != (ssize_t)sizeof(response)) {
       LOGE("Failed reading companion response.");
 
       close(daemon_fd);
@@ -224,33 +213,47 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
     }
 
     switch (response) {
-      /* INFO: Even without any entry, we should still just deal with it */
       case 0: {
         close(daemon_fd);
 
         return -2;
       }
       case 1: { return daemon_fd; }
-      /* TODO: Should we be closing daemon socket here? (in non-0-and-1 case) */
       default: {
         close(daemon_fd);
 
         return -1;
       }
     }
-  /* INFO: if pid == 0: */
   }
 
+  /* Child process: double-fork so companion is reparented to init */
   close(daemon_fd);
 
-  /* INFO: There is no case where this will fail with a valid fd. */
-  /* INFO: Remove FD_CLOEXEC flag to avoid closing upon exec */
+  pid_t grand_pid = fork();
+  if (grand_pid < 0) {
+    close(companion_fd);
+    _exit(1);
+  }
+  if (grand_pid > 0) {
+    close(companion_fd);
+    _exit(0);
+  }
+
   if (fcntl(companion_fd, F_SETFD, 0) == -1) {
     LOGE("Failed removing FD_CLOEXEC flag: %s", strerror(errno));
 
     close(companion_fd);
 
-    exit(1);
+    _exit(1);
+  }
+
+  int devnull = open("/dev/null", O_RDWR);
+  if (devnull >= 0) {
+    dup2(devnull, STDIN_FILENO);
+    dup2(devnull, STDOUT_FILENO);
+    dup2(devnull, STDERR_FILENO);
+    if (devnull > STDERR_FILENO) close(devnull);
   }
 
   char *process = argv[0];
@@ -270,15 +273,11 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
 
   char companion[] = "companion";
   char *eargv[] = { process_name, companion, companion_fd_str, NULL };
-  if (non_blocking_execv(ZYGISKD_PATH, eargv) == -1) {
-    LOGE("Failed executing companion: %s", strerror(errno));
+  execv(ZYGISKD_PATH, eargv);
 
-    close(companion_fd);
-
-    exit(1);
-  }
-
-  exit(0);
+  LOGE("Failed executing companion: %s", strerror(errno));
+  close(companion_fd);
+  _exit(1);
 }
 
 /* WARNING: Dynamic memory based */
@@ -290,10 +289,8 @@ void zygiskd_start(char *restrict argv[]) {
 
   struct root_impl impl;
   get_impl(&impl);
-  if (impl.impl == None || impl.impl == Multiple) {
-    const char *msg = NULL;
-    if (impl.impl == None) msg = "Unsupported environment: Unknown root implementation";
-    else msg = "Unsupported environment: Multiple root implementations found";
+  if (impl.impl != KernelSU) {
+    const char *msg = "Unsupported environment: KernelSU is required";
 
     LOGE("%s", msg);
 
@@ -370,6 +367,8 @@ void zygiskd_start(char *restrict argv[]) {
   while (1) {
     int client_fd = accept(socket_fd, NULL, NULL);
     if (client_fd == -1) {
+      if (errno == EINTR) continue;
+
       LOGE("accept: %s", strerror(errno));
 
       break;
@@ -377,18 +376,13 @@ void zygiskd_start(char *restrict argv[]) {
 
     uint8_t action8 = 0;
     ssize_t len = read_uint8_t(client_fd, &action8);
-    if (len == -1) {
-      LOGE("read: %s", strerror(errno));
+    if (len != (ssize_t)sizeof(action8)) {
+      if (len == -1) LOGE("read: %s", strerror(errno));
+      else LOGI("Client disconnected");
 
       close(client_fd);
 
-      break;
-    } else if (len == 0) {
-      LOGI("Client disconnected");
-
-      close(client_fd);
-
-      break;
+      continue;
     }
 
     enum DaemonSocketAction action = (enum DaemonSocketAction)action8;
@@ -418,16 +412,7 @@ void zygiskd_start(char *restrict argv[]) {
         ssize_t ret = read_uint32_t(client_fd, &uid);
         ASSURE_SIZE_READ("GetProcessFlags", "uid", ret, sizeof(uid), break);
 
-        /* INFO: Only used for Magisk, as it saves process names and not UIDs. */
-        char process[PROCESS_NAME_MAX_LEN];
-        ret = read_string(client_fd, process, sizeof(process));
-        if (ret == -1) {
-          LOGE("Failed reading process name.");
-
-          break;
-        }
-
-        uint32_t flags = 0;
+        uint32_t flags = PROCESS_ROOT_IS_KSU;
         if (first_process) {
           flags |= PROCESS_IS_FIRST_STARTED;
 
@@ -440,28 +425,8 @@ void zygiskd_start(char *restrict argv[]) {
           if (uid_granted_root(uid)) {
             flags |= PROCESS_GRANTED_ROOT;
           }
-          if (uid_should_umount(uid, (const char *const)process)) {
+          if (uid_should_umount(uid)) {
             flags |= PROCESS_ON_DENYLIST;
-          }
-        }
-
-        switch (impl.impl) {
-          case None: { break; }
-          case Multiple: { break; }
-          case KernelSU: {
-            flags |= PROCESS_ROOT_IS_KSU;
-
-            break;
-          }
-          case APatch: {
-            flags |= PROCESS_ROOT_IS_APATCH;
-
-            break;
-          }
-          case Magisk: {
-            flags |= PROCESS_ROOT_IS_MAGISK;
-
-            break;
           }
         }
 
@@ -471,27 +436,7 @@ void zygiskd_start(char *restrict argv[]) {
         break;
       }
       case GetInfo: {
-        uint32_t flags = 0;
-
-        switch (impl.impl) {
-          case None: { break; }
-          case Multiple: { break; }
-          case KernelSU: {
-            flags |= PROCESS_ROOT_IS_KSU;
-
-            break;
-          }
-          case APatch: {
-            flags |= PROCESS_ROOT_IS_APATCH;
-
-            break;
-          }
-          case Magisk: {
-            flags |= PROCESS_ROOT_IS_MAGISK;
-
-            break;
-          }
-        }
+        uint32_t flags = PROCESS_ROOT_IS_KSU;
 
         ssize_t ret = write_uint32_t(client_fd, flags);
         ASSURE_SIZE_WRITE("GetInfo", "flags", ret, sizeof(flags), break);
@@ -558,39 +503,31 @@ void zygiskd_start(char *restrict argv[]) {
           }
         }
 
-        if (module->companion <= -1) {
+        if (module->companion == -1) {
           module->companion = spawn_companion(argv, module->name, module->lib_fd);
 
           if (module->companion >= 0) {
             LOGI(" - Spawned companion for \"%s\": %d", module->name, module->companion);
           } else if (module->companion == -2) {
-            LOGE(" - No companion spawned for \"%s\" because it has no entry.", module->name);
+            LOGI(" - No companion spawned for \"%s\" because it has no entry.", module->name);
           } else {
             LOGE(" - Failed to spawn companion for \"%s\": %s", module->name, strerror(errno));
           }
         }
 
-        /*
-          INFO: Companion already exists or was created. In any way,
-                 it should be in the while loop to receive fds now,
-                 so just sending the file descriptor of the client is
-                 safe.
-        */
         if (module->companion >= 0) {
           LOGI(" - Sending companion fd socket of module \"%s\"", module->name);
 
           if (write_fd(module->companion, client_fd) == -1) {
             LOGE(" - Failed to send companion fd socket of module \"%s\"", module->name);
 
-            ret = write_uint8_t(client_fd, 0);
-            ASSURE_SIZE_WRITE("RequestCompanionSocket", "response", ret, sizeof(uint8_t), break);
-
             close(module->companion);
             module->companion = -1;
+
+            ret = write_uint8_t(client_fd, 0);
+            ASSURE_SIZE_WRITE("RequestCompanionSocket", "response", ret, sizeof(uint8_t), break);
           }
         } else {
-          LOGE(" - Failed to spawn companion for module \"%s\"", module->name);
-
           ret = write_uint8_t(client_fd, 0);
           ASSURE_SIZE_WRITE("RequestCompanionSocket", "response", ret, sizeof(uint8_t), break);
         }
@@ -614,7 +551,7 @@ void zygiskd_start(char *restrict argv[]) {
         char module_dir[PATH_MAX];
         snprintf(module_dir, PATH_MAX, "%s/%s", PATH_MODULES_DIR, context.modules[index].name);
 
-        int fd = open(module_dir, O_RDONLY);
+        int fd = open(module_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd == -1) {
           LOGE("Failed opening module directory \"%s\": %s", module_dir, strerror(errno));
 
@@ -647,9 +584,9 @@ void zygiskd_start(char *restrict argv[]) {
         ASSURE_SIZE_WRITE("UpdateMountNamespace", "our_pid", ret, sizeof(our_pid), break);
 
         if ((enum MountNamespaceState)mns_state == Clean)
-          save_mns_fd(pid, Mounted, impl);
+          save_mns_fd(pid, Mounted);
 
-        int ns_fd = save_mns_fd(pid, (enum MountNamespaceState)mns_state, impl);
+        int ns_fd = save_mns_fd(pid, (enum MountNamespaceState)mns_state);
         if (ns_fd == -1) {
           LOGE("Failed to save mount namespace fd for pid %d: %s", pid, strerror(errno));
 

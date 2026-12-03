@@ -576,7 +576,7 @@ static void do_hook_zygote(JNIEnv *env) {
     break;
   }
 
-  jni_hook_list_add(clz, hooks, hooks_count);
+  if (hooks_count > 0) jni_hook_list_add(clz, hooks, hooks_count);
 }
 
 #endif /* JNI_HOOKS_H */

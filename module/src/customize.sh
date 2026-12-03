@@ -4,8 +4,6 @@ SKIPUNZIP=1
 DEBUG=@DEBUG@
 MIN_KSU_VERSION=@MIN_KSU_VERSION@
 MIN_KSUD_VERSION=@MIN_KSUD_VERSION@
-MIN_MAGISK_VERSION=@MIN_MAGISK_VERSION@
-MIN_APATCH_VERSION=@MIN_APATCH_VERSION@
 
 if [ "$BOOTMODE" ] && [ "$KSU" ]; then
   ui_print "- Installing from KernelSU app"
@@ -22,32 +20,10 @@ if [ "$BOOTMODE" ] && [ "$KSU" ]; then
     ui_print "! Please update KernelSU Manager to latest version"
     abort    "*********************************************************"
   fi
-  if [ "$(which magisk)" ]; then
-    ui_print "*********************************************************"
-    ui_print "! Multiple root implementation is NOT supported!"
-    ui_print "! Please uninstall Magisk before installing ReZygisk"
-    abort    "*********************************************************"
-  fi
-  elif [ "$BOOTMODE" ] && [ "$APATCH" ]; then
-    ui_print "- Installing from APatch app"
-    if ! [ "$APATCH_VER_CODE" ] || [ "$APATCH_VER_CODE" -lt "$MIN_APATCH_VERSION" ]; then
-      ui_print "*********************************************************"
-      ui_print "! APatch version is too old!"
-      ui_print "! Please update APatch to latest version"
-      abort    "*********************************************************"
-    fi
-elif [ "$BOOTMODE" ] && [ "$MAGISK_VER_CODE" ]; then
-  ui_print "- Installing from Magisk app"
-  if [ "$MAGISK_VER_CODE" -lt "$MIN_MAGISK_VERSION" ]; then
-    ui_print "*********************************************************"
-    ui_print "! Magisk version is too old!"
-    ui_print "! Please update Magisk to latest version"
-    abort    "*********************************************************"
-  fi
 else
   ui_print "*********************************************************"
-  ui_print "! Install from recovery is not supported"
-  ui_print "! Please install from KernelSU or Magisk app"
+  ui_print "! Only KernelSU is supported!"
+  ui_print "! Please install from KernelSU Manager app"
   abort    "*********************************************************"
 fi
 
@@ -82,22 +58,20 @@ extract "$ZIPFILE" 'customize.sh'  "$TMPDIR/.vunzip"
 extract "$ZIPFILE" 'verify.sh'     "$TMPDIR/.vunzip"
 extract "$ZIPFILE" 'sepolicy.rule' "$TMPDIR"
 
-if [ "$KSU" ]; then
-  ui_print "- Checking SELinux patches"
-  if ! check_sepolicy "$TMPDIR/sepolicy.rule"; then
-    ui_print "*********************************************************"
-    ui_print "! Unable to apply SELinux patches!"
-    ui_print "! Your kernel may not support SELinux patch fully"
-    abort    "*********************************************************"
-  fi
+ui_print "- Checking SELinux patches"
+if ! check_sepolicy "$TMPDIR/sepolicy.rule"; then
+  ui_print "*********************************************************"
+  ui_print "! Unable to apply SELinux patches!"
+  ui_print "! Your kernel may not support SELinux patch fully"
+  abort    "*********************************************************"
 fi
 
 ui_print "- Extracting module files"
+mkdir -p /data/adb/service.d
 extract "$ZIPFILE" 'module.prop'     "$MODPATH"
 extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
-extract "$ZIPFILE" 'service.sh'      "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
-extract "$ZIPFILE" 'rezygisk.sh' "/data/adb/service.d/"
+extract "$ZIPFILE" 'rezygisk.sh'     "/data/adb/service.d/"
 
 cp "$MODPATH/module.prop" "$MODPATH/module.prop.bak"
 
@@ -106,8 +80,7 @@ chmod +x "/data/adb/service.d/rezygisk.sh"
 
 mv "$TMPDIR/sepolicy.rule" "$MODPATH"
 
-mkdir "$MODPATH/bin"
-mkdir "$MODPATH/webroot"
+mkdir -p "$MODPATH/bin" "$MODPATH/webroot"
 
 ui_print "- Extracting webroot"
 unzip -o "$ZIPFILE" "webroot/*" -x "*.sha256" -d "$MODPATH"
@@ -127,15 +100,19 @@ fi
 SUPPORTS_32BIT=false
 SUPPORTS_64BIT=false
 
-if [[ "$CPU_ABIS" == *"x86"* && "$CPU_ABIS" != "x86_64" || "$CPU_ABIS" == *"armeabi"* ]]; then
-  SUPPORTS_32BIT=true
-  ui_print "- Device supports 32-bit"
-fi
+case ",$CPU_ABIS," in
+  *,x86,*|*,armeabi*)
+    SUPPORTS_32BIT=true
+    ui_print "- Device supports 32-bit"
+    ;;
+esac
 
-if [[ "$CPU_ABIS" == *"x86_64"* || "$CPU_ABIS" == *"arm64-v8a"* ]]; then
-  SUPPORTS_64BIT=true
-  ui_print "- Device supports 64-bit"
-fi
+case ",$CPU_ABIS," in
+  *,x86_64,*|*,arm64-v8a,*)
+    SUPPORTS_64BIT=true
+    ui_print "- Device supports 64-bit"
+    ;;
+esac
 
 if [ "$SUPPORTS_32BIT" = true ]; then
   mkdir "$MODPATH/lib"
@@ -204,7 +181,7 @@ fi
 
 # If Huawei's Maple is enabled, system_server is created with a special way which is out of Zygisk's control
 HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)
-if [ "$HUAWEI_MAPLE_ENABLED" == "1" ]; then
+if [ "$HUAWEI_MAPLE_ENABLED" = "1" ]; then
   ui_print "- Add ro.maple.enable=0"
   echo "ro.maple.enable=0" >>"$MODPATH/system.prop"
 fi

@@ -18,9 +18,7 @@ enum rezygiskd_flags : uint32_t {
   PROCESS_ON_DENYLIST = (1u << 1),
 
   PROCESS_IS_MANAGER = (1u << 27),
-  PROCESS_ROOT_IS_APATCH = (1u << 28),
   PROCESS_ROOT_IS_KSU = (1u << 29),
-  PROCESS_ROOT_IS_MAGISK = (1u << 30),
   PROCESS_IS_FIRST_STARTED = (1u << 31),
 
   PRIVATE_MASK = PROCESS_IS_FIRST_STARTED
@@ -181,9 +179,7 @@ static inline void rz_module_call_on_load(struct rezygisk_module *m, void *env) 
 
 static inline void rz_module_call_pre_app_specialize(struct rezygisk_module *m, struct app_specialize_args_v5 *args) {
   if (!m->abi.pre_app_specialize) {
-    /* NOTE: Original Zygisk API expects all modules to have all specialize functions. Not
-               doing so will cause a null pointer deference in Magisk's Zygisk. */
-    LOGW("Module [%s] doesn't have pre_app_specialize. Skipping it.", m->lib.img->elf);
+    LOGW("Module [%s] doesn't have pre_app_specialize. Skipping it.", (m->lib.img && m->lib.img->elf) ? m->lib.img->elf : "<unknown>");
 
     return;
   }
@@ -232,9 +228,7 @@ static inline void rz_module_call_pre_app_specialize(struct rezygisk_module *m, 
 
 static inline void rz_module_call_post_app_specialize(struct rezygisk_module *m, const struct app_specialize_args_v5 *args) {
   if (!m->abi.post_app_specialize) {
-    /* NOTE: Original Zygisk API expects all modules to have all specialize functions. Not
-               doing so will cause a null pointer deference in Magisk's Zygisk. */
-    LOGW("Module [%s] doesn't have post_app_specialize. Skipping it.", m->lib.img->elf);
+    LOGW("Module [%s] doesn't have post_app_specialize. Skipping it.", (m->lib.img && m->lib.img->elf) ? m->lib.img->elf : "<unknown>");
 
     return;
   }
@@ -283,9 +277,7 @@ static inline void rz_module_call_post_app_specialize(struct rezygisk_module *m,
 
 static inline void rz_module_call_pre_server_specialize(struct rezygisk_module *m, struct server_specialize_args_v1 *args) {
   if (!m->abi.pre_server_specialize) {
-    /* NOTE: Original Zygisk API expects all modules to have all specialize functions. Not
-               doing so will cause a null pointer deference in Magisk's Zygisk. */
-    LOGW("Module [%s] doesn't have pre_server_specialize. Skipping it.", m->lib.img->elf);
+    LOGW("Module [%s] doesn't have pre_server_specialize. Skipping it.", (m->lib.img && m->lib.img->elf) ? m->lib.img->elf : "<unknown>");
 
     return;
   }
@@ -295,9 +287,7 @@ static inline void rz_module_call_pre_server_specialize(struct rezygisk_module *
 
 static inline void rz_module_call_post_server_specialize(struct rezygisk_module *m, const struct server_specialize_args_v1 *args) {
   if (!m->abi.post_server_specialize) {
-    /* NOTE: Original Zygisk API expects all modules to have all specialize functions. Not
-               doing so will cause a null pointer deference in Magisk's Zygisk. */
-    LOGW("Module [%s] doesn't have post_server_specialize. Skipping it.", m->lib.img->elf);
+    LOGW("Module [%s] doesn't have post_server_specialize. Skipping it.", (m->lib.img && m->lib.img->elf) ? m->lib.img->elf : "<unknown>");
 
     return;
   }

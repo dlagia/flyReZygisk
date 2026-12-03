@@ -1,5 +1,6 @@
-#include <stdio.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include <fcntl.h>
@@ -14,29 +15,48 @@
 
 #include "ptrace_clear.h"
 
-static bool seccomp_filters_visible() {
-  FILE *status_file = fopen("/proc/self/status", "r");
-  if (!status_file) {
+static bool seccomp_filters_visible(void) {
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  if (fd == -1) {
     PLOGE("open /proc/self/status");
 
     return true;
   }
 
-  char line[256];
-  while (fgets(line, sizeof(line), status_file)) {
-    if (strncmp(line, "Seccomp_filters:", strlen("Seccomp_filters:")) != 0) continue;
+  char buf[4096];
+  bool found = false;
+  size_t carry = 0;
 
-    fclose(status_file);
+  while (1) {
+    ssize_t n = TEMP_FAILURE_RETRY(read(fd, buf + carry, sizeof(buf) - 1 - carry));
+    if (n <= 0) break;
 
-    return true;
+    size_t total = carry + (size_t)n;
+    buf[total] = '\0';
+
+    if (strstr(buf, "\nSeccomp_filters:") != NULL ||
+        strncmp(buf, "Seccomp_filters:", sizeof("Seccomp_filters:") - 1) == 0) {
+      found = true;
+      break;
+    }
+
+    size_t keep = sizeof("\nSeccomp_filters:") - 1;
+    if (total > keep) {
+      memmove(buf, buf + total - keep, keep);
+      carry = keep;
+    } else {
+      carry = total;
+    }
   }
 
-  fclose(status_file);
+  close(fd);
+  memset(buf, 0, sizeof(buf));
+  __asm__ volatile("" : : "r"(buf) : "memory");
 
-  return false;
+  return found;
 }
 
-void perform_ptrace_message_clear() {
+void perform_ptrace_message_clear(void) {
   /* INFO: Since kernel 5.10, Seccomp filters are visible, making hiding via seccomp event unusable */
   if (seccomp_filters_visible()) {
     LOGD("Seccomp filters are visible, skipping using hiding via seccomp event");
@@ -44,7 +64,7 @@ void perform_ptrace_message_clear() {
     return;
   }
 
-  int rnd_fd = open("/dev/urandom", O_RDONLY);
+  int rnd_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
   if (rnd_fd == -1) {
     PLOGE("open /dev/urandom");
 
@@ -52,7 +72,7 @@ void perform_ptrace_message_clear() {
   }
 
   uint32_t args[4] = { 0 };
-  if (read(rnd_fd, &args, sizeof(args)) != sizeof(args)) {
+  if (TEMP_FAILURE_RETRY(read(rnd_fd, &args, sizeof(args))) != (ssize_t)sizeof(args)) {
     PLOGE("read /dev/urandom");
 
     close(rnd_fd);
@@ -65,35 +85,28 @@ void perform_ptrace_message_clear() {
   args[0] |= 0x10000;
 
   struct sock_filter filter[] = {
-    /* INFO: Check syscall number */
+    /* INFO: Check syscall number (use harmless __NR_getpid so fallback never kills Zygote) */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit_group, 0, 9),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getpid, 0, 9),
 
-    /* INFO: Load and check arg0 (lower 32 bits) */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, args[0], 0, 7),
 
-    /* INFO: Load and check arg1 (lower 32 bits) */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, args[1], 0, 5),
 
-    /* INFO: Load and check arg2 (lower 32 bits) */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, args[2], 0, 3),
 
-    /* INFO: Load and check arg3 (lower 32 bits) */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, args[3], 0, 1),
 
-    /* INFO: All match: return TRACE => will trigger PTRACE_EVENT_SECCOMP */
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
-
-    /* INFO: Default: allow */
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
 
   struct sock_fprog prog = {
-    .len = (unsigned short)(sizeof(filter)/sizeof(filter[0])),
+    .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
     .filter = filter,
   };
 
@@ -103,6 +116,6 @@ void perform_ptrace_message_clear() {
     return;
   }
 
-  /* INFO: This will trigger a ptrace event, syscall will not execute due to tracee_skip_syscall */
-  syscall(__NR_exit_group, args[0], args[1], args[2], args[3]);
+  /* INFO: Triggers PTRACE_EVENT_SECCOMP to clear stale ptrace_message; harmless if not skipped */
+  syscall(__NR_getpid, args[0], args[1], args[2], args[3]);
 }

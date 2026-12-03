@@ -53,21 +53,23 @@ export async function load() {
   const monitor_status = document.getElementById('monitor_status')
   const strings = await getStrings(whichCurrentPage())
 
+  const runCtl = (cmd) => exec(`if [ -x /data/adb/modules/rezygisk/bin/zygisk-ptrace64 ]; then /data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl ${cmd}; else /data/adb/modules/rezygisk/bin/zygisk-ptrace32 ctl ${cmd}; fi`)
+
   monitor_start.addEventListener('click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.tracing
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl start')
+    runCtl('start')
   })
 
   monitor_stop.addEventListener('click', () => {
     monitor_status.innerHTML = strings.monitor.status.exiting
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl exit')
+    runCtl('exit')
   })
 
   monitor_pause.addEventListener('click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.stopped
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl stop')
+    runCtl('stop')
   })
 
   return;

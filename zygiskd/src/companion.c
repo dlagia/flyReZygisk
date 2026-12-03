@@ -69,9 +69,7 @@ void *entry_thread(void *arg) {
              if the module companion already closed the fd.
   */
   struct stat st1;
-  if (fstat(fd, &st1) != -1 && st0.st_ino == st1.st_ino) {
-    LOGI(" - Client fd changed after module entry");
-
+  if (fstat(fd, &st1) != -1 && st0.st_dev == st1.st_dev && st0.st_ino == st1.st_ino) {
     close(fd);
   }
 
@@ -143,13 +141,13 @@ void companion_entry(int fd) {
 
       close(client_fd);
 
-      break;
+      continue;
     }
 
     args->fd = client_fd;
     args->entry = module_entry;
 
-    LOGI("New companion request.\n - Module name: %s\n - Client fd: %d\n", name, client_fd);
+    LOGI("New companion request. Module name: %s, Client fd: %d", name, client_fd);
 
     ret = write_uint8_t(client_fd, 1);
     if (ret != sizeof(uint8_t)) {
@@ -158,7 +156,7 @@ void companion_entry(int fd) {
       free(args);
       close(client_fd);
 
-      break;
+      continue;
     }
 
     pthread_t thread;
@@ -168,7 +166,7 @@ void companion_entry(int fd) {
       close(client_fd);
       free(args);
 
-      break;
+      continue;
     }
 
     pthread_detach(thread);

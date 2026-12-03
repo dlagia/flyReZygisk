@@ -73,15 +73,21 @@ bool get_regs(int pid, struct user_regs_struct *regs) {
     };
 
     if (ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &iov) == -1) {
-      PLOGE("GETREGSET failed, trying GETREGS");
+      #if defined(__arm__)
+        PLOGE("GETREGSET failed, trying GETREGS");
 
-      if (ptrace(/* PTRACE_GETREGS */ 12, pid, 0, regs) == -1) {
-        PLOGE("GETREGS");
+        if (ptrace(/* PTRACE_GETREGS */ 12, pid, 0, regs) == -1) {
+          PLOGE("GETREGS");
+
+          return false;
+        }
+
+        return true;
+      #else
+        PLOGE("GETREGSET");
 
         return false;
-      }
-
-      return true;
+      #endif
     }
   #endif
 
@@ -102,15 +108,21 @@ bool set_regs(int pid, struct user_regs_struct *regs) {
     };
 
     if (ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &iov) == -1) {
-      PLOGE("SETREGSET failed, trying SETREGS");
+      #if defined(__arm__)
+        PLOGE("SETREGSET failed, trying SETREGS");
 
-      if (ptrace(/* PTRACE_SETREGS */ 13, pid, 0, regs) == -1) {
-        PLOGE("SETREGS");
+        if (ptrace(/* PTRACE_SETREGS */ 13, pid, 0, regs) == -1) {
+          PLOGE("SETREGS");
+
+          return false;
+        }
+
+        return true;
+      #else
+        PLOGE("SETREGSET");
 
         return false;
-      }
-
-      return true;
+      #endif
     }
   #endif
 
@@ -222,14 +234,18 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
       long remain = (args_size - 6L) * sizeof(long);
       align_stack(regs, remain);
 
-      if (write_proc(pid, (uintptr_t) regs->REG_SP, &args[6], remain) != remain)
+      if (write_proc(pid, (uintptr_t) regs->REG_SP, &args[6], remain) != remain) {
         LOGE("failed to push arguments");
+        return 0;
+      }
     }
 
     regs->REG_SP -= sizeof(long);
 
-    if (write_proc(pid, (uintptr_t) regs->REG_SP, &return_addr, sizeof(return_addr)) != sizeof(return_addr))
+    if (write_proc(pid, (uintptr_t) regs->REG_SP, &return_addr, sizeof(return_addr)) != sizeof(return_addr)) {
       LOGE("failed to write return addr");
+      return 0;
+    }
 
     regs->REG_IP = func_addr;
   #elif defined(__i386__)
@@ -237,14 +253,18 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
       long remain = (args_size) * sizeof(long);
       align_stack(regs, remain);
 
-      if (write_proc(pid, (uintptr_t) regs->REG_SP, args, remain) != remain)
+      if (write_proc(pid, (uintptr_t) regs->REG_SP, args, remain) != remain) {
         LOGE("failed to push arguments");
+        return 0;
+      }
     }
 
     regs->REG_SP -= sizeof(long);
 
-    if (write_proc(pid, (uintptr_t) regs->REG_SP, &return_addr, sizeof(return_addr)) != sizeof(return_addr))
+    if (write_proc(pid, (uintptr_t) regs->REG_SP, &return_addr, sizeof(return_addr)) != sizeof(return_addr)) {
       LOGE("failed to write return addr");
+      return 0;
+    }
 
     regs->REG_IP = func_addr;
   #elif defined(__aarch64__)
@@ -256,7 +276,10 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
       long remain = (args_size - 8) * sizeof(long);
       align_stack(regs, remain);
 
-      write_proc(pid, (uintptr_t)regs->REG_SP, &args[8], remain);
+      if (write_proc(pid, (uintptr_t)regs->REG_SP, &args[8], remain) != remain) {
+        LOGE("failed to push arguments");
+        return 0;
+      }
     }
 
     regs->regs[30] = return_addr;
@@ -270,7 +293,10 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
       long remain = (args_size - 4) * sizeof(long);
       align_stack(regs, remain);
 
-      write_proc(pid, (uintptr_t)regs->REG_SP, &args[4], remain);
+      if (write_proc(pid, (uintptr_t)regs->REG_SP, &args[4], remain) != remain) {
+        LOGE("failed to push arguments");
+        return 0;
+      }
     }
 
     regs->uregs[14] = return_addr;
@@ -292,9 +318,13 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
     return 0;
   }
 
-  ptrace(PTRACE_CONT, pid, 0, 0);
+  if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+    PLOGE("PTRACE_CONT in remote_call");
 
-  int status;
+    return 0;
+  }
+
+  int status = 0;
   wait_for_trace(pid, &status, __WALL);
   if (!get_regs(pid, regs)) {
     LOGE("failed to get regs after call");
@@ -302,8 +332,13 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
     return 0;
   }
 
-  if (WSTOPSIG(status) == SIGSEGV) {
-    if ((uintptr_t)regs->REG_IP != return_addr) {
+  if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV) {
+    #if defined(__arm__)
+      bool ret_ok = (((uintptr_t)regs->REG_IP & ~1u) == (return_addr & ~1u));
+    #else
+      bool ret_ok = ((uintptr_t)regs->REG_IP == return_addr);
+    #endif
+    if (!ret_ok) {
       LOGE("wrong return addr %p", (void *) regs->REG_IP);
 
       return 0;
@@ -320,17 +355,22 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
   return 0;
 }
 
-int fork_dont_care() {
+int fork_dont_care(void) {
   pid_t pid = fork();
 
-  if (pid < 0) PLOGE("fork 1");
-  else if (pid == 0) {
+  if (pid < 0) {
+    PLOGE("fork 1");
+  } else if (pid == 0) {
     pid = fork();
-    if (pid < 0) PLOGE("fork 2");
-    else if (pid > 0) exit(0);
+    if (pid < 0) {
+      PLOGE("fork 2");
+      _exit(1);
+    } else if (pid > 0) {
+      _exit(0);
+    }
   } else {
     int status;
-    waitpid(pid, &status, __WALL);
+    TEMP_FAILURE_RETRY(waitpid(pid, &status, __WALL));
   }
 
   return pid;
@@ -405,7 +445,12 @@ uintptr_t find_syscall_gadget(int pid, struct maps_info *remote_map) {
           return m->start + j + 1;
         }
       #else
-        for (size_t j = 0; j + insn_size <= region_size; j += insn_size) {
+        #if defined(__x86_64__) || defined(__i386__)
+          const size_t scan_step = 1;
+        #else
+          const size_t scan_step = insn_size;
+        #endif
+        for (size_t j = 0; j + insn_size <= region_size; j += scan_step) {
           if (memcmp(buf + j, &svc_insn, insn_size) != 0) continue;
 
           uintptr_t addr = m->start + j + insn_bias;
@@ -688,9 +733,18 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
     return false;
   }
 
+  char exe_path[PATH_MAX] = { 0 };
+  bool has_exe = (get_program(pid, exe_path, sizeof(exe_path)) == 0 && exe_path[0] != '\0');
+  bool found = false;
+
   for (size_t i = 0; i < remote_map->length; i++) {
     const struct map_entry *m = &remote_map->maps[i];
-    if (!m->path || m->offset != 0 || !strstr(m->path, "app_process")) continue;
+    if (!m->path || m->offset != 0) continue;
+    if (has_exe) {
+      if (strcmp(m->path, exe_path) != 0 && !strstr(m->path, "app_process")) continue;
+    } else if (!strstr(m->path, "app_process")) {
+      continue;
+    }
 
     uintptr_t bias = 0, got_off = 0;
     if (!find_jump_slot_got_offset(m->path, "__libc_init", &bias, &got_off)) {
@@ -702,9 +756,17 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
     }
 
     *out_libc_init_got_slot = ((uintptr_t)m->start - bias) + got_off;
+    found = true;
+    break;
   }
 
   free_maps(remote_map);
+
+  if (!found || *out_libc_init_got_slot == 0) {
+    LOGE("Failed to locate __libc_init GOT slot for pid %d", pid);
+
+    return false;
+  }
 
   uintptr_t initial_value = 0;
   if (read_proc(pid, *out_libc_init_got_slot, &initial_value, sizeof(initial_value)) != sizeof(initial_value)) {
@@ -714,7 +776,7 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
   }
 
   /* INFO: Loop till linker changes the value (resolves the symbol) */
-  while (1) {
+  for (int steps = 0; steps < 8192; steps++) {
     uintptr_t current_value = 0;
     if (read_proc(pid, *out_libc_init_got_slot, &current_value, sizeof(current_value)) != sizeof(current_value)) {
       LOGE("Failed to read current value of __libc_init GOT slot at 0x%" PRIxPTR, *out_libc_init_got_slot);
@@ -745,6 +807,9 @@ bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *ou
       return false;
     }
   }
+
+  LOGE("Timed out waiting for linker to resolve __libc_init for pid %d", pid);
+  return false;
 }
 
 bool ptrace_poke_uintptr(pid_t pid, uintptr_t addr, uintptr_t value) {
@@ -846,11 +911,11 @@ bool wait_for_ptrace_syscall_stop(int pid, int *status) {
 }
 
 long remote_syscall(int pid, struct user_regs_struct *regs, uintptr_t syscall_gadget, long sysnr, long *args, size_t args_size) {
+  (void)regs;
   LOGV("Remote syscall %ld args %zu at gadget %p", sysnr, args_size, (void *)syscall_gadget);
 
   long ret = -1;
 
-  /* Save tracee's current register state (all architectures) */
   struct user_regs_struct saved_regs;
   if (!get_regs(pid, &saved_regs)) {
     LOGE("Failed to get regs for save");
@@ -858,84 +923,69 @@ long remote_syscall(int pid, struct user_regs_struct *regs, uintptr_t syscall_ga
     return -1;
   }
 
-  /* Use *regs as scratch for syscall setup */
-  #if defined(__aarch64__)
-    /* x8 = syscall number, x0-x5 = args */
-    regs->regs[8] = sysnr;
-    for (size_t i = 0; i < 6; i++) {
-      regs->regs[i] = 0;
-    }
-    for (size_t i = 0; i < args_size && i < 6; i++) {
-      regs->regs[i] = args[i];
-    }
-    regs->REG_IP = syscall_gadget;
-    /* INFO: BTYPE so stepping the aarch64 vDSO svc will be accepted by the CPU */
-    regs->pstate &= ~AARCH64_PSTATE_BTYPE_MASK;
-  #elif defined(__arm__)
-    /* r7 = syscall number, r0-r5 = args */
-    regs->uregs[7] = sysnr;
-    for (size_t i = 0; i < 6; i++) {
-      regs->uregs[i] = 0;
-    }
-    for (size_t i = 0; i < args_size && i < 6; i++) {
-      regs->uregs[i] = args[i];
-    }
-    regs->REG_IP = syscall_gadget;
+  struct user_regs_struct sc_regs = saved_regs;
 
-    /* INFO: Handle Thumb mode */
+  #if defined(__aarch64__)
+    sc_regs.regs[8] = sysnr;
+    for (size_t i = 0; i < 6; i++) sc_regs.regs[i] = 0;
+    for (size_t i = 0; i < args_size && i < 6; i++) sc_regs.regs[i] = args[i];
+    sc_regs.REG_IP = syscall_gadget;
+    sc_regs.pstate &= ~AARCH64_PSTATE_BTYPE_MASK;
+  #elif defined(__arm__)
+    sc_regs.uregs[7] = sysnr;
+    for (size_t i = 0; i < 6; i++) sc_regs.uregs[i] = 0;
+    for (size_t i = 0; i < args_size && i < 6; i++) sc_regs.uregs[i] = args[i];
+    sc_regs.REG_IP = syscall_gadget;
+
     unsigned long CPSR_T_MASK = 1lu << 5;
     if ((syscall_gadget & 1) != 0) {
-      regs->REG_IP = syscall_gadget & ~1;
-      regs->uregs[16] |= CPSR_T_MASK;
+      sc_regs.REG_IP = syscall_gadget & ~1;
+      sc_regs.uregs[16] |= CPSR_T_MASK;
     } else {
-      regs->uregs[16] &= ~CPSR_T_MASK;
+      sc_regs.uregs[16] &= ~CPSR_T_MASK;
     }
   #elif defined(__x86_64__)
-    /* rax = syscall number, rdi,rsi,rdx,r10,r8,r9 = args */
-    regs->REG_SYSNR = sysnr;
-    regs->rax = sysnr;
-    regs->rdi = 0;
-    regs->rsi = 0;
-    regs->rdx = 0;
-    regs->r10 = 0;
-    regs->r8 = 0;
-    regs->r9 = 0;
+    sc_regs.REG_SYSNR = sysnr;
+    sc_regs.rax = sysnr;
+    sc_regs.rdi = 0;
+    sc_regs.rsi = 0;
+    sc_regs.rdx = 0;
+    sc_regs.r10 = 0;
+    sc_regs.r8 = 0;
+    sc_regs.r9 = 0;
 
-    if (args_size >= 1) regs->rdi = args[0];
-    if (args_size >= 2) regs->rsi = args[1];
-    if (args_size >= 3) regs->rdx = args[2];
-    if (args_size >= 4) regs->r10 = args[3];
-    if (args_size >= 5) regs->r8 = args[4];
-    if (args_size >= 6) regs->r9 = args[5];
-    regs->REG_IP = syscall_gadget;
+    if (args_size >= 1) sc_regs.rdi = args[0];
+    if (args_size >= 2) sc_regs.rsi = args[1];
+    if (args_size >= 3) sc_regs.rdx = args[2];
+    if (args_size >= 4) sc_regs.r10 = args[3];
+    if (args_size >= 5) sc_regs.r8 = args[4];
+    if (args_size >= 6) sc_regs.r9 = args[5];
+    sc_regs.REG_IP = syscall_gadget;
   #elif defined(__i386__)
-    /* eax = syscall number, ebx,ecx,edx,esi,edi,ebp = args */
-    regs->REG_SYSNR = sysnr;
-    regs->eax = sysnr;
-    regs->ebx = 0;
-    regs->ecx = 0;
-    regs->edx = 0;
-    regs->esi = 0;
-    regs->edi = 0;
-    regs->ebp = 0;
+    sc_regs.REG_SYSNR = sysnr;
+    sc_regs.eax = sysnr;
+    sc_regs.ebx = 0;
+    sc_regs.ecx = 0;
+    sc_regs.edx = 0;
+    sc_regs.esi = 0;
+    sc_regs.edi = 0;
+    sc_regs.ebp = 0;
 
-    if (args_size >= 1) regs->ebx = args[0];
-    if (args_size >= 2) regs->ecx = args[1];
-    if (args_size >= 3) regs->edx = args[2];
-    if (args_size >= 4) regs->esi = args[3];
-    if (args_size >= 5) regs->edi = args[4];
-    if (args_size >= 6) regs->ebp = args[5];
-    regs->REG_IP = syscall_gadget;
+    if (args_size >= 1) sc_regs.ebx = args[0];
+    if (args_size >= 2) sc_regs.ecx = args[1];
+    if (args_size >= 3) sc_regs.edx = args[2];
+    if (args_size >= 4) sc_regs.esi = args[3];
+    if (args_size >= 5) sc_regs.edi = args[4];
+    if (args_size >= 6) sc_regs.ebp = args[5];
+    sc_regs.REG_IP = syscall_gadget;
   #endif
 
-  if (!set_regs(pid, regs)) {
+  if (!set_regs(pid, &sc_regs)) {
     LOGE("Failed to set regs for syscall");
 
     goto restore_regs;
   }
 
-  /* INFO: We must perform this code twice. The first time is to step into the syscall entry,
-             and the second time is to step out of the syscall exit. */
   for (int i = 0; i < 2; i++) {
     if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
       PLOGE("PTRACE_SYSCALL");
@@ -951,40 +1001,39 @@ long remote_syscall(int pid, struct user_regs_struct *regs, uintptr_t syscall_ga
       LOGV("Remote syscall %ld got PTRACE_SYSCALL entry-stop, continuing to exit-stop", sysnr);
   }
 
-  if (!get_regs(pid, regs)) {
+  if (!get_regs(pid, &sc_regs)) {
     LOGE("Failed to get regs after PTRACE_SYSCALL");
 
     ret = -1;
     goto restore_regs;
   }
 
-  ret = (long)regs->REG_RET;
+  ret = (long)sc_regs.REG_RET;
 
   LOGV("Remote syscall %ld succeeded: %ld", sysnr, ret);
 
   restore_regs:
-    *regs = saved_regs;
-    if (!set_regs(pid, regs)) LOGE("Failed to restore regs after syscall");
+    if (!set_regs(pid, &saved_regs)) LOGE("Failed to restore regs after syscall");
 
     return ret;
 }
 
-void tracee_skip_syscall(int pid) {
+bool tracee_skip_syscall(int pid) {
   struct user_regs_struct regs;
   if (!get_regs(pid, &regs)) {
     LOGE("Failed to get seccomp regs");
 
-    exit(1);
+    return false;
   }
 
   regs.REG_SYSNR = -1;
   if (!set_regs(pid, &regs)) {
     LOGE("Failed to set seccomp regs");
 
-    exit(1);
+    return false;
   }
 
-  /* INFO: It might not work, don't check for error */
+  /* INFO: Best-effort syscall-number override on ARM/AArch64 */
   #if defined(__aarch64__)
     int sysnr = -1;
     struct iovec iov = {
@@ -995,6 +1044,8 @@ void tracee_skip_syscall(int pid) {
   #elif defined(__arm__)
     ptrace(PTRACE_SET_SYSCALL, pid, 0, (void *) -1);
   #endif
+
+  return true;
 }
 
 void wait_for_trace(int pid, int *status, int flags) {
@@ -1004,24 +1055,27 @@ void wait_for_trace(int pid, int *status, int flags) {
       if (errno == EINTR) continue;
 
       PLOGE("wait %d failed", pid);
-      /* INFO: Allow the caller can detect the failure */
-      *status = 255 << 8; /* INFO: WIFEXITED, WEXITSTATUS=255 */
+      *status = 255 << 8;
 
       return;
     }
 
-    /* INFO: We'll fork there. This will signal SIGCHLD. We just ignore and continue
-               to avoid blocking/not continuing. */
     if (WIFSTOPPED(*status) && WSTOPSIG(*status) == SIGCHLD) {
       LOGI("process %d stopped by SIGCHLD, continue", pid);
 
-      ptrace(PTRACE_CONT, pid, 0, 0);
+      if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+        PLOGE("PTRACE_CONT after SIGCHLD");
+        return;
+      }
 
       continue;
-    } else if (*status >> 8 == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8))) {
+    } else if (WIFSTOPPED(*status) && *status >> 8 == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8))) {
       tracee_skip_syscall(pid);
 
-      ptrace(PTRACE_CONT, pid, 0, 0);
+      if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+        PLOGE("PTRACE_CONT after SECCOMP");
+        return;
+      }
 
       continue;
     } else if (!WIFSTOPPED(*status)) {
@@ -1030,7 +1084,6 @@ void wait_for_trace(int pid, int *status, int flags) {
 
       LOGE("process %d not stopped for trace: %s", pid, status_str);
 
-      /* INFO: Return the status to the caller instead of killing the tracer */
       return;
     }
 
@@ -1039,6 +1092,7 @@ void wait_for_trace(int pid, int *status, int flags) {
 }
 
 void parse_status(int status, char *buf, size_t len) {
+  if (len == 0) return;
   snprintf(buf, len, "0x%x ", status);
 
   if (WIFEXITED(status)) {
@@ -1054,6 +1108,8 @@ void parse_status(int status, char *buf, size_t len) {
 }
 
 int get_program(int pid, char *buf, size_t size) {
+  if (size == 0) return -1;
+
   char path[PATH_MAX];
   snprintf(path, sizeof(path), "/proc/%d/exe", pid);
 
@@ -1067,7 +1123,7 @@ int get_program(int pid, char *buf, size_t size) {
   if ((size_t)sz >= size) {
     LOGW("Program path truncated (%zd >= %zu)", sz, size);
 
-    sz = size - 1;
+    sz = (ssize_t)(size - 1);
   }
 
   buf[sz] = '\0';

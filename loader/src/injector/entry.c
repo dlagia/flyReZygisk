@@ -6,6 +6,7 @@
 
 #include "hook.h"
 #include "ptrace_clear.h"
+#include "registers.h"
 
 __attribute__((visibility("default")))
 void entry(void *addr, size_t size, int tango_flag) {
@@ -17,6 +18,7 @@ void entry(void *addr, size_t size, int tango_flag) {
   struct stat self_stat;
   if (stat("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
     PLOGE("Failed to stat self library");
+    registers_clear();
 
     return;
   }
@@ -36,9 +38,11 @@ void entry(void *addr, size_t size, int tango_flag) {
 
   if (!rezygiskd_zygote_injected()) {
     LOGE("ReZygiskd is not running");
+    registers_clear();
 
     return;
   }
 
   LOGD("Zygisk library execution done, addr: %p, size: %zu", addr, size);
+  registers_clear();
 }

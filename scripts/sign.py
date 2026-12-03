@@ -14,8 +14,6 @@ import struct
 import hashlib
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 def file_sign_data(name: str, filepath: str) -> bytes:
   """
     Build the sign data block for a single file:
@@ -50,7 +48,7 @@ def sign_machikado(module_dir: str, sig_name: str, abi: str, is_64bit: bool, pri
   entries = []
 
   # INFO: The files where virtual = real
-  for fname in ["module.prop", "rezygisk.sh", "sepolicy.rule", "post-fs-data.sh", "service.sh", "uninstall.sh"]:
+  for fname in ["module.prop", "rezygisk.sh", "sepolicy.rule", "post-fs-data.sh", "uninstall.sh"]:
     vpath = root / fname
     entries.append((str(vpath), fname, str(vpath)))
 
@@ -78,6 +76,7 @@ def sign_machikado(module_dir: str, sig_name: str, abi: str, is_64bit: bool, pri
     sign_data.extend(file_sign_data(vname, rpath))
 
   # INFO: Sign with Ed25519
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
   priv_key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
   signature = priv_key.sign(bytes(sign_data))
 
@@ -130,6 +129,7 @@ def sign_misaki(module_dir: str, private_key_bytes: bytes, public_key_bytes: byt
   for fpath in all_files:
     sign_data.extend(file_sign_data(fpath.name, str(fpath)))
 
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
   priv_key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
   signature = priv_key.sign(bytes(sign_data))
 

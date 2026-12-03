@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
@@ -10,21 +11,27 @@
 #include "misc.h"
 
 int parse_int(const char *str) {
+  if (!str || !*str) return -1;
+
   int val = 0;
 
-  char *c = (char *)str;
+  const char *c = str;
   while (*c) {
     if (*c > '9' || *c < '0')
       return -1;
 
-    val = val * 10 + *c - '0';
+    int digit = *c - '0';
+    if (val > (INT_MAX - digit) / 10)
+      return -1;
+
+    val = val * 10 + digit;
     c++;
   }
 
   return val;
 }
 
-struct kernel_version parse_kversion() {
+struct kernel_version parse_kversion(void) {
   struct utsname uts;
   if (uname(&uts) == -1) {
     PLOGE("uname");
@@ -81,17 +88,21 @@ struct maps_info *parse_maps(const char *pid) {
   }
   info_array->length = 0;
 
-  char line[1024];
-  while (fgets(line, sizeof(line), fp) != NULL) {
-    line[strlen(line) - 1] = '\0';
+  char *line = NULL;
+  size_t line_cap = 0;
+  ssize_t line_len;
+  while ((line_len = getline(&line, &line_cap, fp)) != -1) {
+    while (line_len > 0 && (line[line_len - 1] == '\n' || line[line_len - 1] == '\r')) {
+      line[--line_len] = '\0';
+    }
 
-    uintptr_t start, end, offset;
-    unsigned int dev_major, dev_minor;
-    ino_t inode;
+    uintptr_t start = 0, end = 0, offset = 0;
+    unsigned int dev_major = 0, dev_minor = 0;
+    uint64_t inode = 0;
     char perms[5] = { 0 };
-    int path_off;
+    int path_off = 0;
 
-    if (sscanf(line, "%" PRIxPTR "-%" PRIxPTR " %4s %" PRIxPTR " %x:%x %lu %n",
+    if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %" SCNxPTR " %x:%x %" SCNu64 " %n",
                &start, &end, perms, &offset, &dev_major, &dev_minor, &inode, &path_off) != 7) {
       continue;
     }
@@ -101,7 +112,7 @@ struct maps_info *parse_maps(const char *pid) {
     if (perms[1] == 'w') perms_bit |= PROT_WRITE;
     if (perms[2] == 'x') perms_bit |= PROT_EXEC;
 
-    while (isspace((unsigned char)line[path_off]))
+    while (path_off < line_len && isspace((unsigned char)line[path_off]))
       path_off++;
 
     char *path_str = strdup(line + path_off);
@@ -112,6 +123,9 @@ struct maps_info *parse_maps(const char *pid) {
     }
 
     if (info_array->length >= infos_capacity) {
+      if (infos_capacity > SIZE_MAX / (2 * sizeof(struct map_entry))) {
+        goto cleanup_maps_and_path;
+      }
       infos_capacity *= 2;
       struct map_entry *tmp_maps = realloc(info_array->maps, infos_capacity * sizeof(struct map_entry));
       if (!tmp_maps) {
@@ -129,7 +143,7 @@ struct maps_info *parse_maps(const char *pid) {
       .is_private = (perms[3] == 'p'),
       .offset = offset,
       .dev = makedev(dev_major, dev_minor),
-      .inode = inode,
+      .inode = (ino_t)inode,
       .path = path_str
     };
 
@@ -140,6 +154,7 @@ struct maps_info *parse_maps(const char *pid) {
     cleanup_maps_and_path:
       free(path_str);
     cleanup_maps:
+      free(line);
       for (size_t i = 0; i < info_array->length; i++) {
         free(info_array->maps[i].path);
       }
@@ -151,11 +166,13 @@ struct maps_info *parse_maps(const char *pid) {
       return NULL;
   }
 
+  free(line);
   fclose(fp);
 
   if (info_array->length == 0) {
     LOGE("Failed to find any maps in %s", pid);
 
+    free(info_array->maps);
     free(info_array);
 
     return NULL;

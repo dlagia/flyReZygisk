@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 
-void init_monitor();
+void init_monitor(void);
 
 bool trace_zygote(int pid, bool is_tango);
 

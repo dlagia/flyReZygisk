@@ -15,8 +15,6 @@
 
 #include "elf_util.h"
 
-#define SHT_GNU_HASH 0x6ffffff6
-
 uint32_t ElfHash(const char *name) {
   uint32_t h = 0, g = 0;
 
@@ -187,16 +185,16 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     return NULL;
   }
 
-  img->size = st.st_size;
-
-  if (img->size <= sizeof(ElfW(Ehdr))) {
-    LOGE("Invalid file size %zu for %s", img->size, elf);
+  if (st.st_size <= (off_t)sizeof(ElfW(Ehdr))) {
+    LOGE("Invalid file size %lld for %s", (long long)st.st_size, elf);
 
     close(fd);
     ElfImg_destroy(img);
 
     return NULL;
   }
+
+  img->size = (size_t)st.st_size;
 
   img->header = (ElfW(Ehdr) *)mmap(NULL, img->size, PROT_READ, MAP_PRIVATE, fd, 0);
 
@@ -219,7 +217,9 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     return NULL;
   }
 
-  if (img->header->e_shoff == 0 || img->header->e_shentsize == 0 || img->header->e_shnum == 0) {
+  if (img->header->e_shoff == 0 || img->header->e_shentsize < sizeof(ElfW(Shdr)) || img->header->e_shnum == 0 ||
+      img->header->e_shoff >= img->size ||
+      (size_t)img->header->e_shnum > (img->size - (size_t)img->header->e_shoff) / img->header->e_shentsize) {
     LOGW("Section header table missing or invalid in %s", elf);
   } else {
     img->section_header = offsetOf_Shdr(img->header, img->header->e_shoff);
@@ -233,10 +233,14 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
   ElfW(Shdr) *symtab_shdr = NULL;
 
   char *section_str = NULL;
+  size_t section_str_size = 0;
   if (img->section_header && img->header->e_shstrndx != SHN_UNDEF) {
     if (img->header->e_shstrndx < img->header->e_shnum) {
-      ElfW(Shdr) *shstrtab_hdr = img->section_header + img->header->e_shstrndx;
-      section_str = offsetOf_char(img->header, shstrtab_hdr->sh_offset);
+      ElfW(Shdr) *shstrtab_hdr = (ElfW(Shdr) *)((uintptr_t)img->section_header + (size_t)img->header->e_shstrndx * img->header->e_shentsize);
+      if (shstrtab_hdr->sh_offset < img->size && shstrtab_hdr->sh_size <= img->size - shstrtab_hdr->sh_offset) {
+        section_str = offsetOf_char(img->header, shstrtab_hdr->sh_offset);
+        section_str_size = shstrtab_hdr->sh_size;
+      }
     } else {
       LOGW("Section header string table index (%u) out of bounds (%u)", img->header->e_shstrndx, img->header->e_shnum);
     }
@@ -248,7 +252,11 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     uintptr_t shoff = (uintptr_t)img->section_header;
     for (int i = 0; i < img->header->e_shnum; i++, shoff += img->header->e_shentsize) {
       ElfW(Shdr) *section_h = (ElfW(Shdr *))shoff;
-      char *sname = section_str ? (section_h->sh_name + section_str) : "<?>";
+      if (section_h->sh_type != SHT_NOBITS &&
+          (section_h->sh_offset > img->size || section_h->sh_size > img->size - section_h->sh_offset)) {
+        continue;
+      }
+      char *sname = (section_str && section_h->sh_name < section_str_size) ? (section_h->sh_name + section_str) : "<?>";
       size_t entsize = section_h->sh_entsize;
 
       switch (section_h->sh_type) {
@@ -282,14 +290,19 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
           ElfW(Word) *d_un = offsetOf_Word(img->header, section_h->sh_offset);
 
           if (section_h->sh_size >= 2 * sizeof(ElfW(Word))) {
-            img->nbucket_ = d_un[0];
+            size_t nbucket = d_un[0];
+            size_t nchain = d_un[1];
+            size_t max_words = section_h->sh_size / sizeof(ElfW(Word));
 
-            if (img->nbucket_ > 0 && section_h->sh_size >= (2 + img->nbucket_ + d_un[1]) * sizeof(ElfW(Word))) {
+            if (nbucket > 0 && nbucket <= max_words - 2 && nchain <= max_words - 2 - nbucket) {
+              img->nbucket_ = (ElfW(Word))nbucket;
               img->bucket_ = d_un + 2;
               img->chain_ = img->bucket_ + img->nbucket_;
             } else {
               LOGW("Invalid SHT_HASH size or nbucket count in section %s", sname);
               img->nbucket_ = 0;
+              img->bucket_ = NULL;
+              img->chain_ = NULL;
             }
           } else {
             LOGW("SHT_HASH section %s too small", sname);
@@ -301,16 +314,24 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
           ElfW(Word) *d_buf = offsetOf_Word(img->header, section_h->sh_offset);
 
           if (section_h->sh_size >= 4 * sizeof(ElfW(Word))) {
-            img->gnu_nbucket_ = d_buf[0];
-            img->gnu_symndx_ = d_buf[1];
-            img->gnu_bloom_size_ = d_buf[2];
-            img->gnu_shift2_ = d_buf[3];
+            uint32_t nbuckets = d_buf[0];
+            uint32_t symndx = d_buf[1];
+            uint32_t bloom_size = d_buf[2];
+            uint32_t shift2 = d_buf[3];
 
-            size_t expected_min_size = 4 * sizeof(ElfW(Word)) +
-                                      img->gnu_bloom_size_ * sizeof(uintptr_t) +
-                                      img->gnu_nbucket_ * sizeof(uint32_t);
+            size_t rem = section_h->sh_size - 4 * sizeof(ElfW(Word));
+            bool ok = nbuckets > 0 && bloom_size > 0 &&
+                      (size_t)bloom_size <= rem / sizeof(uintptr_t);
+            if (ok) {
+              rem -= (size_t)bloom_size * sizeof(uintptr_t);
+              ok = (size_t)nbuckets <= rem / sizeof(uint32_t);
+            }
 
-            if (img->gnu_nbucket_ > 0 && img->gnu_bloom_size_ > 0 && section_h->sh_size >= expected_min_size) {
+            if (ok) {
+              img->gnu_nbucket_ = nbuckets;
+              img->gnu_symndx_ = symndx;
+              img->gnu_bloom_size_ = bloom_size;
+              img->gnu_shift2_ = shift2;
               img->gnu_bloom_filter_ = (uintptr_t *)(d_buf + 4);
               img->gnu_bucket_ = (uint32_t *)(img->gnu_bloom_filter_ + img->gnu_bloom_size_);
               img->gnu_chain_ = img->gnu_bucket_ + img->gnu_nbucket_;
@@ -320,11 +341,15 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
                 LOGW("Calculated GNU hash chain seems out of bounds for section %s", sname);
 
                 img->gnu_nbucket_ = 0;
+                img->gnu_bucket_ = NULL;
+                img->gnu_chain_ = NULL;
               }
             } else {
               LOGW("Invalid SHT_GNU_HASH size or parameters in section %s", sname);
 
               img->gnu_nbucket_ = 0;
+              img->gnu_bucket_ = NULL;
+              img->gnu_chain_ = NULL;
             }
           } else {
             LOGW("SHT_GNU_HASH section %s too small", sname);
@@ -493,21 +518,24 @@ ElfW(Addr) GnuLookup(ElfImg *restrict img, const char *name, uint32_t hash, unsi
 
   uint32_t sym_index = img->gnu_bucket_[hash % img->gnu_nbucket_];
   if (sym_index < img->gnu_symndx_) {
-    LOGW("Symbol %s hash %u maps to bucket %u index %u (below gnu_symndx %u), not exported?", name, hash, hash % img->gnu_nbucket_, sym_index, img->gnu_symndx_);
+    LOGV("Symbol %s hash %u maps to bucket %u index %u (below gnu_symndx %u)", name, hash, hash % img->gnu_nbucket_, sym_index, img->gnu_symndx_);
 
     return 0;
   }
 
-  char *strings = (char *)img->strtab_start;
-  uint32_t chain_val = img->gnu_chain_[sym_index - img->gnu_symndx_];
+  if (!img->dynsym || img->dynsym->sh_entsize == 0 || !img->strtab) {
+    return 0;
+  }
 
-  ElfW(Word) dynsym_count = img->dynsym->sh_size / img->dynsym->sh_entsize;
+  ElfW(Word) dynsym_count = (ElfW(Word))(img->dynsym->sh_size / img->dynsym->sh_entsize);
   if (sym_index >= dynsym_count) {
     LOGE("Symbol index %u out of bounds", sym_index);
 
     return 0;
   }
 
+  char *strings = (char *)img->strtab_start;
+  uint32_t chain_val = img->gnu_chain_[sym_index - img->gnu_symndx_];
   ElfW(Sym) *sym = img->dynsym_start + sym_index;
 
   if (sym->st_name >= img->strtab->sh_size) {
@@ -553,13 +581,18 @@ ElfW(Addr) GnuLookup(ElfImg *restrict img, const char *name, uint32_t hash, unsi
 }
 
 ElfW(Addr) ElfLookup(ElfImg *restrict img, const char *restrict name, uint32_t hash, unsigned char *sym_type) {
-  if (img->nbucket_ == 0 || !img->bucket_ || !img->chain_ || !img->dynsym_start || !img->strtab_start)
+  if (img->nbucket_ == 0 || !img->bucket_ || !img->chain_ || !img->dynsym || img->dynsym->sh_entsize == 0 ||
+      !img->dynsym_start || !img->strtab || !img->strtab_start)
     return 0;
 
+  size_t dynsym_count = img->dynsym->sh_size / img->dynsym->sh_entsize;
   char *strings = (char *)img->strtab_start;
 
-  for (size_t n = img->bucket_[hash % img->nbucket_]; n != STN_UNDEF; n = img->chain_[n]) {
+  size_t steps = 0;
+  for (size_t n = img->bucket_[hash % img->nbucket_]; n != STN_UNDEF && n < dynsym_count && steps < dynsym_count; n = img->chain_[n], steps++) {
     ElfW(Sym) *sym = img->dynsym_start + n;
+
+    if (sym->st_name >= img->strtab->sh_size) break;
 
     if (strcmp(name, strings + sym->st_name) == 0 && sym->st_shndx != SHN_UNDEF) {
       unsigned int type = ELF_ST_TYPE(sym->st_info);
@@ -688,8 +721,9 @@ ElfW(Addr) getSymbOffset(ElfImg *img, const char *name, unsigned char *sym_type)
 
     __asm__ volatile(
       "ecall"
-      : "=r"(a0)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a7)
+      : "+r"(a0)
+      : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a7)
+      : "memory"
     );
 
     return -a0;

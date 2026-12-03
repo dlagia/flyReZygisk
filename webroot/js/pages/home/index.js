@@ -62,7 +62,7 @@ async function _getAndroidVersion() {
   }
 
   if (androidVersionCmd.stdout && androidVersionCmd.stdout.length !== 0) {
-    return androidVersionCmd.stdout
+    return androidVersionCmd.stdout.trim()
   } else {
     return '???'
   }
@@ -97,11 +97,10 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
     return;
   }
 
-  if (firstRun) {
-    rzState.expectedWorking = ReZygiskState.zygote === undefined ? 0 : (ReZygiskState.zygote['64'] !== undefined ? 1 : 0) + (ReZygiskState.zygote['32'] !== undefined ? 1 : 0)
-  }
+  rzState.expectedWorking = ReZygiskState.zygote === undefined ? 0 : (ReZygiskState.zygote['64'] !== undefined ? 1 : 0) + (ReZygiskState.zygote['32'] !== undefined ? 1 : 0)
+  rzState.actuallyWorking = 0
 
-  if (ReZygiskState.zygote['64'] && ReZygiskState.zygote !== undefined) {
+  if (ReZygiskState.zygote !== undefined && ReZygiskState.zygote['64'] !== undefined) {
     const zygote64 = ReZygiskState.zygote['64']
 
     zygote_divs[0].style.display = 'block'
@@ -110,7 +109,7 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
       case 1: {
         zygote_status_divs[0].innerHTML = strings.info.zygote.injected
 
-        if (firstRun) rzState.actuallyWorking++
+        rzState.actuallyWorking++
 
         break
       }
@@ -119,7 +118,7 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
     }
   }
 
-  if (ReZygiskState.zygote && ReZygiskState.zygote['32'] !== undefined) {
+  if (ReZygiskState.zygote !== undefined && ReZygiskState.zygote['32'] !== undefined) {
     const zygote32 = ReZygiskState.zygote['32']
 
     zygote_divs[1].style.display = 'block'
@@ -128,7 +127,7 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
       case 1: {
         zygote_status_divs[1].innerHTML = strings.info.zygote.injected
 
-        if (firstRun) rzState.actuallyWorking++
+        rzState.actuallyWorking++
 
         break
       }
@@ -172,9 +171,8 @@ export async function loadOnceView() {
 
   let root_impl = ReZygiskState ? ReZygiskState.root : null
   if (!root_impl) root_impl = strings.unknown
-  if (root_impl === 'Multiple') root_impl = strings.rootImpls.multiple
 
-  document.getElementById('root_impl').innerHTML = root_impl
+  document.getElementById('root_impl').textContent = root_impl
 
   _updateDynamicElement(true, ReZygiskState, strings)
 

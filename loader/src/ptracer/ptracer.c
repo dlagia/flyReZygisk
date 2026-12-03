@@ -83,6 +83,15 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
   }
 
   void *libc_return_addr = find_module_return_addr(map, "libc.so");
+  if (!libc_return_addr) {
+    LOGE("Failed to find libc return address");
+
+    free_maps(local_map);
+    free_maps(map);
+
+    return false;
+  }
+
   uintptr_t remote_base = 0, injector_entry = 0;
   size_t remote_size = 0;
 
@@ -211,11 +220,24 @@ bool trace_zygote(int pid, bool tango_flag) {
              ptrace_message, we need to call PTRACE_SYSCALL to reset the
              ptrace_message to 0, the default/normal state.
         */
-        ptrace(PTRACE_SYSCALL, pid, 0, 0);
+        if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
+          PLOGE("PTRACE_SYSCALL before detach");
+          ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+          return false;
+        }
 
         WAIT_OR_DIE
 
+        if (ptrace(PTRACE_DETACH, pid, 0, SIGCONT) == -1) {
+          PLOGE("PTRACE_DETACH");
+          return false;
+        }
+      } else {
+        char status_str[64];
+        parse_status(status, status_str, sizeof(status_str));
+        LOGE("Expected SIGCONT after resume, found: %s", status_str);
         ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+        return false;
       }
     } else {
       char status_str[64];

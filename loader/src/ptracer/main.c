@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,29 +16,43 @@ int main(int argc, char **argv) {
 
     return 0;
   } else if (argc >= 3 && strcmp(argv[1], "trace") == 0) {
-      bool is_tango = false;
-      bool do_restart = false;
+    bool is_tango = false;
+    bool do_restart = false;
 
-      for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--restart") == 0) do_restart = true;
-        else if (strcmp(argv[i], "--tango") == 0) is_tango = true;
-      }
+    for (int i = 3; i < argc; i++) {
+      if (strcmp(argv[i], "--restart") == 0) do_restart = true;
+      else if (strcmp(argv[i], "--tango") == 0) is_tango = true;
+    }
 
-      /* INFO: We need to be fast enough to not miss Tango's injection point,
-                 so we just delay for Tango Zygote. */
-      if (do_restart && !is_tango) rezygiskd_zygote_restart();
+    errno = 0;
+    char *end = NULL;
+    long pid = strtol(argv[2], &end, 10);
+    if (errno != 0 || end == argv[2] || *end != '\0' || pid <= 1 || pid > INT_MAX) {
+      fprintf(stderr, "[ReZygisk]: Invalid target PID: %s\n", argv[2]);
 
-      long pid = strtol(argv[2], 0, 0);
-      if (!trace_zygote(pid, is_tango)) {
-        kill(pid, SIGKILL);
+      return 1;
+    }
 
-        return 1;
-      }
+    /* INFO: We need to be fast enough to not miss Tango's injection point,
+               so we just delay for Tango Zygote. */
+    if (do_restart && !is_tango) rezygiskd_zygote_restart();
 
-      if (do_restart && is_tango) rezygiskd_zygote_restart();
+    if (!trace_zygote((int)pid, is_tango)) {
+      kill((pid_t)pid, SIGKILL);
 
-      return 0;
+      return 1;
+    }
+
+    if (do_restart && is_tango) rezygiskd_zygote_restart();
+
+    return 0;
   } else if (argc >= 2 && strcmp(argv[1], "ctl") == 0) {
+    if (argc < 3) {
+      printf("[ReZygisk]: Usage: %s ctl <start|stop|exit>\n", argv[0]);
+
+      return 1;
+    }
+
     enum rezygiskd_command command;
 
     if (strcmp(argv[2], "start") == 0) command = START;
@@ -57,33 +74,28 @@ int main(int argc, char **argv) {
 
     return 0;
   } else if (argc >= 2 && strcmp(argv[1], "version") == 0) {
-    /* INFO: Noop*/
-
     return 0;
   } else if (argc >= 2 && strcmp(argv[1], "info") == 0) {
-    struct rezygisk_info info;
+    struct rezygisk_info info = { 0 };
     rezygiskd_get_info(&info);
+
+    if (!info.running) {
+      printf("Daemon is not running.\n");
+
+      return 1;
+    }
 
     printf("Daemon process PID: %d\n", info.pid);
 
     switch (info.root_impl) {
-      case ROOT_IMPL_NONE: {
-        printf("Root implementation: none\n");
-
-        break;
-      }
-      case ROOT_IMPL_APATCH: {
-        printf("Root implementation: APatch\n");
-
-        break;
-      }
       case ROOT_IMPL_KERNELSU: {
         printf("Root implementation: KernelSU\n");
 
         break;
       }
-      case ROOT_IMPL_MAGISK: {
-        printf("Root implementation: Magisk\n");
+      case ROOT_IMPL_NONE:
+      default: {
+        printf("Root implementation: none\n");
 
         break;
       }

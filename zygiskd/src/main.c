@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,19 +15,27 @@ int main(int argc, char *argv[]) {
   if (argc > 1) {
     if (strcmp(argv[1], "companion") == 0) {
       if (argc < 3) {
-        LOGI("Usage: zygiskd companion <fd>");
+        fprintf(stderr, "Usage: zygiskd companion <fd>\n");
 
         return 1;
       }
 
-      int fd = atoi(argv[2]);
-      companion_entry(fd);
+      errno = 0;
+      char *end = NULL;
+      long parsed_fd = strtol(argv[2], &end, 10);
+      if (errno != 0 || end == argv[2] || *end != '\0' || parsed_fd < 0 || parsed_fd > INT_MAX) {
+        LOGE("Invalid companion fd: %s", argv[2]);
+
+        return 1;
+      }
+
+      companion_entry((int)parsed_fd);
 
       return 0;
     }
 
     else if (strcmp(argv[1], "version") == 0) {
-      LOGI("ReZygisk Daemon %s", ZKSU_VERSION);
+      printf("ReZygisk Daemon %s\n", ZKSU_VERSION);
 
       return 0;
     }
@@ -39,13 +49,14 @@ int main(int argc, char *argv[]) {
       char impl_name[LONGEST_ROOT_IMPL_NAME];
       stringify_root_impl_name(impl, impl_name);
 
-      LOGI("Root implementation: %s", impl_name);
+      printf("Root implementation: %s\n", impl_name);
+      root_impl_cleanup();
 
       return 0;
     }
 
     else {
-      LOGI("Usage: zygiskd [companion|version|root]");
+      printf("Usage: zygiskd [companion|version|root]\n");
 
       return 0;
     }

@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -74,6 +75,7 @@ struct zygisk_context {
   const char *process;
 
   int pid;
+  bool forked;
   uint32_t flags;
   uint32_t info_flags;
   uint8_t allowed_fds[MAX_FD_SIZE];
@@ -112,6 +114,10 @@ DCL_PRE_POST(nativeForkSystemServer);
 #undef DCL_PRE_POST
 
 static inline bool is_zygote_child(struct zygisk_context *ctx) {
+  if (FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE) || FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) {
+    return ctx->pid == 0;
+  }
+
   return ctx->pid <= 0;
 }
 
@@ -141,6 +147,12 @@ size_t zygisk_module_length = 0;
 
 static bool should_unmap_zygisk = false;
 static bool enable_unloader = false;
+static atomic_flag unloader_hooked = ATOMIC_FLAG_INIT;
+static bool hooked_fork = false;
+static bool hooked_strdup = false;
+static bool hooked_property_get = false;
+static bool hooked_reopen = false;
+static bool hooked_setstacksize = false;
 
 /* INFO: Helper function to add to PLT hook list */
 static bool plt_hook_list_add(const char *lib_path, const char *symbol, void *new_func, void **backup) {
@@ -203,7 +215,7 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
 
   if (dry_run) return true;
 
-  int updated_ns = open(ns_path, O_RDONLY);
+  int updated_ns = open(ns_path, O_RDONLY | O_CLOEXEC);
   if (updated_ns == -1) {
     PLOGE("Failed to open mount namespace [%s]", ns_path);
 
@@ -240,7 +252,7 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
            is non-0, or in other words, if we (libzygisk.so) already forked.
 */
 DCL_HOOK_FUNC(int, fork) {
-  return (g_ctx && g_ctx->pid >= 0) ? g_ctx->pid : old_fork();
+  return (g_ctx && g_ctx->forked) ? g_ctx->pid : old_fork();
 }
 
 /* INFO: file_path is a std::string in the actual class. We represent it as opaque bytes. */
@@ -276,10 +288,7 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void 
   const char *file_path = read_std_string(file_path_std_string);
   const bool is_sock = *(const bool *)((uintptr_t)_this + offsetof(struct FileDescriptorInfo, is_sock));
 
-  if (is_sock)
-    goto bypass_fd_check;
-
-  if (strncmp(file_path, "/memfd:/boot-image-methods.art", strlen("/memfd:/boot-image-methods.art")) == 0)
+  if (is_sock || !file_path || file_path[0] != '/' || strncmp(file_path, "/memfd:", 7) == 0)
     goto bypass_fd_check;
 
   if (access(file_path, F_OK) == -1) {
@@ -325,6 +334,7 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
 
       free(zygisk_modules);
       zygisk_modules = NULL;
+      zygisk_module_length = 0;
 
       plti_deinit(&plti_ctx);
 
@@ -335,10 +345,13 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
                free it when we are really before our unmap. */
     free(zygisk_modules);
     zygisk_modules = NULL;
+    zygisk_module_length = 0;
 
     plti_deinit(&plti_ctx);
 
     LOGD("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
+
+    registers_clear();
 
     [[clang::musttail]] return munmap(start_addr, block_size);
   }
@@ -347,12 +360,14 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
 }
 
 static void initialize_jni_hook(void);
+static void unhook_strdup(void);
 
 DCL_HOOK_FUNC(char *, strdup, const char *str) {
-  if (strcmp(str, "com.android.internal.os.ZygoteInit") == 0) {
+  if (!can_hook_jni && str && strcmp(str, "com.android.internal.os.ZygoteInit") == 0) {
     LOGV("strdup %s", str);
 
     initialize_jni_hook();
+    if (can_hook_jni) unhook_strdup();
   }
 
   return old_strdup(str);
@@ -385,13 +400,15 @@ static jint MODIFIER_NATIVE = 0;
 static jmethodID member_getModifiers = NULL;
 
 void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods) {
-  if (!can_hook_jni) return;
+  if (!can_hook_jni || !env || !clz || !methods || numMethods <= 0) return;
 
   jclass clazz = (*env)->FindClass(env, clz);
   if (!clazz) {
     (*env)->ExceptionClear(env);
 
-    memset(methods, 0, numMethods * sizeof(JNINativeMethod));
+    for (int i = 0; i < numMethods; i++) {
+      methods[i].fnPtr = NULL;
+    }
 
     return;
   }
@@ -403,6 +420,11 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     bool is_static = false;
 
     JNINativeMethod *nm = &methods[i];
+    if (hooks_count >= 32) {
+      nm->fnPtr = NULL;
+      continue;
+    }
+
     jmethodID mid = (*env)->GetMethodID(env, clazz, nm->name, nm->signature);
     if (!mid) {
       (*env)->ExceptionClear(env);
@@ -418,6 +440,13 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     }
 
     jobject method = (*env)->ToReflectedMethod(env, clazz, mid, is_static);
+    if (!method) {
+      (*env)->ExceptionClear(env);
+      nm->fnPtr = NULL;
+
+      continue;
+    }
+
     jint modifier = (*env)->CallIntMethod(env, method, member_getModifiers);
     if ((*env)->ExceptionCheck(env) || (modifier & MODIFIER_NATIVE) == 0) {
       (*env)->ExceptionClear(env);
@@ -429,15 +458,18 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     }
 
     void *art_method = amethod_from_reflected_method(env, method);
-    if (hooks_count < 32)
-      hooks[hooks_count++] = *nm;
+    (*env)->DeleteLocalRef(env, method);
+    if (!art_method) {
+      nm->fnPtr = NULL;
+      continue;
+    }
+
+    hooks[hooks_count++] = *nm;
 
     void *orig = amethod_get_data((uintptr_t)art_method);
     nm->fnPtr = orig;
 
     LOGV("replaced %s %s orig %p: %s", clz, nm->name, orig, nm->signature);
-
-    (*env)->DeleteLocalRef(env, method);
   }
 
   if (hooks_count == 0) {
@@ -446,7 +478,10 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     return;
   }
 
-  (*env)->RegisterNatives(env, clazz, hooks, (jint)hooks_count);
+  if ((*env)->RegisterNatives(env, clazz, hooks, (jint)hooks_count) != 0) {
+    (*env)->ExceptionClear(env);
+    LOGE("RegisterNatives failed for %s", clz);
+  }
   (*env)->DeleteLocalRef(env, clazz);
 }
 
@@ -492,6 +527,14 @@ static int collect_dl_libs(struct dl_phdr_info *info, size_t size, void *data) {
       ino = st.st_ino;
     }
 
+    char *path_copy = strdup(info->dlpi_name);
+    if (!path_copy) {
+      LOGE("Failed to duplicate path for %s", info->dlpi_name);
+
+      maps->maps = new_maps;
+      return 0;
+    }
+
     maps->maps = new_maps;
     maps->maps[maps->length++] = (struct map_entry){
       .start = (uintptr_t)info->dlpi_addr + phdr->p_vaddr,
@@ -501,13 +544,8 @@ static int collect_dl_libs(struct dl_phdr_info *info, size_t size, void *data) {
       .inode = ino,
       .perms = PROT_READ,
       .is_private = true,
-      .path = strdup(info->dlpi_name)
+      .path = path_copy
     };
-    if (!maps->maps[maps->length - 1].path) {
-      LOGE("Failed to duplicate path for %s", info->dlpi_name);
-
-      return 0;
-    }
 
     break;
   }
@@ -556,25 +594,30 @@ static struct maps_info *get_loaded_libraries(void) {
   /* INFO: 3.: Zygisk modules loaded via CSOLoader */
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *map = &zygisk_modules[i];
-    if (!map->lib.lib_path || !map->lib.img || !map->lib.img->header) continue;
+    if (!map->lib.lib_path || !map->lib.img || !map->lib.img->base) continue;
+
+    char *path_copy = strdup(map->lib.lib_path);
+    if (!path_copy) continue;
 
     struct map_entry *new_maps = realloc(maps->maps, (maps->length + 1) * sizeof(struct map_entry));
     if (!new_maps) {
       LOGE("Failed to reallocate memory for maps");
+      free(path_copy);
 
       continue;
     }
 
+    size_t map_sz = map->lib.linker.main_map_size ? map->lib.linker.main_map_size : map->lib.img->size;
     maps->maps = new_maps;
     maps->maps[maps->length++] = (struct map_entry) {
-      .start = (uintptr_t)map->lib.img->header,
-      .end = (uintptr_t)map->lib.img->header + map->lib.img->size,
+      .start = (uintptr_t)map->lib.img->base,
+      .end = (uintptr_t)map->lib.img->base + map_sz,
       .offset = 0,
       .dev = map->dev,
       .inode = map->ino,
       .perms = PROT_READ,
       .is_private = true,
-      .path = strdup(map->lib.lib_path)
+      .path = path_copy
     };
   }
 
@@ -601,10 +644,9 @@ static void initialize_jni_hook(void) {
 
     for (size_t i = 0; i < maps->length; i++) {
       struct map_entry *map = &maps->maps[i];
-      if (map->path && !strstr(map->path, "/libnativehelper.so")) continue;
+      if (!map->path || !strstr(map->path, "/libnativehelper.so")) continue;
 
-      /* TODO: Add RTLD_NOLOAD? */
-      void *handle = dlopen(map->path, RTLD_LAZY);
+      void *handle = dlopen(map->path, RTLD_LAZY | RTLD_NOLOAD);
       if (!handle) {
         LOGE("Failed to dlopen %s: %s", map->path, dlerror());
 
@@ -636,16 +678,19 @@ static void initialize_jni_hook(void) {
   if (res != JNI_OK || !env) return;
 
   jclass classMember = (*env)->FindClass(env, "java/lang/reflect/Member");
-  if (classMember) member_getModifiers = (*env)->GetMethodID(env, classMember, "getModifiers", "()I");
+  if (classMember) {
+    member_getModifiers = (*env)->GetMethodID(env, classMember, "getModifiers", "()I");
+    (*env)->DeleteLocalRef(env, classMember);
+  }
+  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 
   jclass classModifier = (*env)->FindClass(env, "java/lang/reflect/Modifier");
   if (classModifier) {
     jfieldID fieldId = (*env)->GetStaticFieldID(env, classModifier, "NATIVE", "I");
     if (fieldId) MODIFIER_NATIVE = (*env)->GetStaticIntField(env, classModifier, fieldId);
+    (*env)->DeleteLocalRef(env, classModifier);
   }
-
-  (*env)->DeleteLocalRef(env, classMember);
-  (*env)->DeleteLocalRef(env, classModifier);
+  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 
   if (!member_getModifiers || MODIFIER_NATIVE == 0) return;
 
@@ -665,15 +710,28 @@ static void initialize_jni_hook(void) {
 
 /* INFO: Module registration and API functions */
 static void api_plt_hook_register(const char *regex, const char *symbol, void *fn, void **backup) {
-  if (!g_ctx || !regex || !symbol || !fn || g_ctx->register_info_count >= MAX_REGISTER_INFO) return;
+  if (!g_ctx || !regex || !symbol || !fn) return;
 
   regex_t re;
   if (regcomp(&re, regex, REG_NOSUB) != 0) return;
 
+  char *sym_copy = strdup(symbol);
+  if (!sym_copy) {
+    regfree(&re);
+    return;
+  }
+
   pthread_mutex_lock(&g_ctx->hook_info_lock);
 
+  if (g_ctx->register_info_count >= MAX_REGISTER_INFO) {
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
+    regfree(&re);
+    free(sym_copy);
+    return;
+  }
+
   g_ctx->register_info[g_ctx->register_info_count].regex = re;
-  g_ctx->register_info[g_ctx->register_info_count].symbol = strdup(symbol);
+  g_ctx->register_info[g_ctx->register_info_count].symbol = sym_copy;
   g_ctx->register_info[g_ctx->register_info_count].callback = fn;
   g_ctx->register_info[g_ctx->register_info_count].backup = backup;
   g_ctx->register_info_count++;
@@ -682,24 +740,42 @@ static void api_plt_hook_register(const char *regex, const char *symbol, void *f
 }
 
 static void api_plt_hook_exclude(const char *regex, const char *symbol) {
-  if (!g_ctx || !regex || g_ctx->ignore_info_count >= MAX_IGNORE_INFO) return;
+  if (!g_ctx || !regex) return;
 
   regex_t re;
   if (regcomp(&re, regex, REG_NOSUB) != 0) return;
 
+  char *sym_copy = symbol ? strdup(symbol) : NULL;
+  if (symbol && !sym_copy) {
+    regfree(&re);
+    return;
+  }
+
   pthread_mutex_lock(&g_ctx->hook_info_lock);
 
+  if (g_ctx->ignore_info_count >= MAX_IGNORE_INFO) {
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
+    regfree(&re);
+    free(sym_copy);
+    return;
+  }
+
   g_ctx->ignore_info[g_ctx->ignore_info_count].regex = re;
-  g_ctx->ignore_info[g_ctx->ignore_info_count].symbol = symbol ? strdup(symbol) : NULL;
+  g_ctx->ignore_info[g_ctx->ignore_info_count].symbol = sym_copy;
   g_ctx->ignore_info_count++;
 
   pthread_mutex_unlock(&g_ctx->hook_info_lock);
 }
 
 static bool api_plt_hook_commit(void) {
-  if (!g_ctx || g_ctx->register_info_count == 0) return false;
+  if (!g_ctx) return false;
 
   pthread_mutex_lock(&g_ctx->hook_info_lock);
+
+  if (g_ctx->register_info_count == 0) {
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
+    return false;
+  }
 
   struct maps_info *map_infos = get_loaded_libraries();
   if (!map_infos) {
@@ -713,7 +789,7 @@ static bool api_plt_hook_commit(void) {
   bool any_failed = false;
   for (size_t i = 0; i < map_infos->length; i++) {
     struct map_entry *map = &map_infos->maps[i];
-    if (map->offset != 0 || !map->is_private || !(map->perms & PROT_READ)) continue;
+    if (!map->path || map->offset != 0 || !map->is_private || !(map->perms & PROT_READ)) continue;
 
     for (size_t r = 0; r < g_ctx->register_info_count; r++) {
       struct register_info *reg = &g_ctx->register_info[r];
@@ -730,17 +806,19 @@ static bool api_plt_hook_commit(void) {
         break;
       }
 
-      if (!ignored && !plti_add_hook(&plti_ctx, map->path, reg->symbol, reg->callback, reg->backup)) {
-        LOGE("Failed to register PLT hook for %s in %s", reg->symbol, map->path);
+      if (!ignored) {
+        if (!plti_add_manual_lib(&plti_ctx, map->path, map->start) ||
+            !plti_add_hook(&plti_ctx, map->path, reg->symbol, reg->callback, reg->backup)) {
+          LOGE("Failed to register PLT hook for %s in %s", reg->symbol, map->path);
 
-        any_failed = true;
+          any_failed = true;
+        }
       }
     }
   }
 
   free_maps(map_infos);
 
-  /* INFO: Clear register_info and ignore_info */
   for (size_t i = 0; i < g_ctx->register_info_count; i++) {
     regfree(&g_ctx->register_info[i].regex);
     free(g_ctx->register_info[i].symbol);
@@ -761,9 +839,12 @@ static bool api_plt_hook_commit(void) {
 static void api_plt_hook_register_v4(dev_t dev, ino_t inode, const char *symbol, void *fn, void **backup) {
   if (!g_ctx || !symbol || !fn) return;
 
+  pthread_mutex_lock(&g_ctx->hook_info_lock);
+
   struct maps_info *maps = get_loaded_libraries();
   if (!maps) {
     LOGE("Failed to scan maps for plt_hook_register_v4");
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
     return;
   }
@@ -784,25 +865,25 @@ static void api_plt_hook_register_v4(dev_t dev, ino_t inode, const char *symbol,
     LOGE("Failed to find library with dev %zu and inode %zu for hook %s", (size_t)dev, (size_t)inode, symbol);
 
     free_maps(maps);
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
     return;
   }
 
   char *lib_path_copy = strdup(lib_path);
+  free_maps(maps);
   if (!lib_path_copy) {
-    LOGE("Failed to duplicate library path for hook %s: %s", symbol, lib_path);
-
-    free_maps(maps);
+    LOGE("Failed to duplicate library path for hook %s", symbol);
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
     return;
   }
-
-  free_maps(maps);
 
   if (!plti_add_manual_lib(&plti_ctx, lib_path_copy, lib_start)) {
     LOGE("Failed to add manual library for hook %s: %s", symbol, lib_path_copy);
 
     free(lib_path_copy);
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
     return;
   }
@@ -812,6 +893,7 @@ static void api_plt_hook_register_v4(dev_t dev, ino_t inode, const char *symbol,
     LOGE("Failed to duplicate symbol name for hook %s in %s", symbol, lib_path_copy);
 
     free(lib_path_copy);
+    pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
     return;
   }
@@ -821,25 +903,25 @@ static void api_plt_hook_register_v4(dev_t dev, ino_t inode, const char *symbol,
 
     free(lib_path_copy);
     free(symbol_copy);
-
-    return;
   }
+
+  pthread_mutex_unlock(&g_ctx->hook_info_lock);
 }
 
 static void api_exempt_fd(int fd) {
-  if (!g_ctx) return;
+  if (!g_ctx || fd < 0) return;
 
   if (FLAG_GET(g_ctx, POST_SPECIALIZE) || FLAG_GET(g_ctx, SKIP_FD_SANITIZATION)) return;
   if (!FLAG_GET(g_ctx, APP_FORK_AND_SPECIALIZE)) return;
   if (g_ctx->exempted_fds_count >= MAX_EXEMPTED_FDS) return;
 
   g_ctx->exempted_fds[g_ctx->exempted_fds_count++] = fd;
-
-  return;
 }
 
 static bool api_plt_hook_commit_v4(void) {
   if (!g_ctx) return false;
+
+  pthread_mutex_lock(&g_ctx->hook_info_lock);
 
   bool any_failed = false;
   for (size_t i = 0; i < plt_hook_list_count; i++) {
@@ -861,6 +943,8 @@ static bool api_plt_hook_commit_v4(void) {
     plt_hook_list = NULL;
     plt_hook_list_count = 0;
   }
+
+  pthread_mutex_unlock(&g_ctx->hook_info_lock);
 
   return !any_failed;
 }
@@ -926,13 +1010,16 @@ static uint32_t api_get_flags(void) {
 }
 
 bool rezygisk_module_register(struct rezygisk_api *api, struct rezygisk_abi const *target_module) {
-  if (!g_ctx || !api || !target_module || target_module->api_version > REZYGISK_API_VERSION) return false;
+  if (!g_ctx || !api || !target_module ||
+      target_module->api_version < 1 || target_module->api_version > REZYGISK_API_VERSION)
+    return false;
+
+  if ((size_t)api->impl < RZID_MAGIC || (size_t)api->impl >= RZID_MAGIC + zygisk_module_length) {
+    LOGE("Invalid module impl pointer during registration");
+    return false;
+  }
 
   LOGD("Registering module with API version %ld", target_module->api_version);
-
-  struct rezygisk_module *m = &zygisk_modules[DECODE_ID(api->impl)];
-  m->abi = *target_module;
-  m->api = *api;
 
   api->hook_jni_native_methods = hook_jni_methods;
   if (target_module->api_version >= 4) {
@@ -953,6 +1040,10 @@ bool rezygisk_module_register(struct rezygisk_api *api, struct rezygisk_abi cons
     api->get_flags = api_get_flags;
   }
 
+  struct rezygisk_module *m = &zygisk_modules[DECODE_ID(api->impl)];
+  m->abi = *target_module;
+  m->api = *api;
+
   return true;
 }
 
@@ -968,14 +1059,11 @@ static int sigmask(int how, int signum) {
 static bool load_modules_only(void);
 
 static void rz_fork_pre(struct zygisk_context *ctx) {
-  /* INFO: Do our own fork before loading any 3rd party code.
-              First block SIGCHLD, unblock after original fork is done.
-  */
   sigmask(SIG_BLOCK, SIGCHLD);
   ctx->pid = old_fork();
+  ctx->forked = true;
   if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
 
-  /* INFO: Record all open fds */
   DIR *dir = opendir("/proc/self/fd");
   if (!dir) {
     PLOGE("Failed to open /proc/self/fd");
@@ -983,23 +1071,14 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
     return;
   }
 
+  int dfd = dirfd(dir);
   struct dirent *entry;
   while ((entry = readdir(dir))) {
     int fd = parse_int(entry->d_name);
-    if (fd == -1) continue;
-
-    if (fd >= MAX_FD_SIZE) {
-      close(fd);
-
-      continue;
-    }
+    if (fd < 0 || fd == dfd || fd >= MAX_FD_SIZE) continue;
 
     ctx->allowed_fds[fd] = 1;
   }
-
-  /* INFO: The dirfd should not be allowed */
-  int dfd = dirfd(dir);
-  if (dfd >= 0 && dfd < MAX_FD_SIZE) ctx->allowed_fds[dfd] = 0;
 
   closedir(dir);
 }
@@ -1008,6 +1087,7 @@ static void mark_fds_allowed(struct zygisk_context *ctx, JNIEnv *env, jintArray 
   if (!fdsArray) return;
 
   jint *arr = (*env)->GetIntArrayElements(env, fdsArray, NULL);
+  if (!arr) return;
   jint len = (*env)->GetArrayLength(env, fdsArray);
 
   for (jint i = 0; i < len; ++i) {
@@ -1021,8 +1101,8 @@ static void mark_fds_allowed(struct zygisk_context *ctx, JNIEnv *env, jintArray 
 static void rz_sanitize_fds(struct zygisk_context *ctx) {
   if (FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
 
-  if (FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE)) {
-    jintArray fdsToIgnore = ctx->args.app->fds_to_ignore ? *ctx->args.app->fds_to_ignore : NULL;
+  if (FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE) && ctx->args.app->fds_to_ignore) {
+    jintArray fdsToIgnore = *ctx->args.app->fds_to_ignore;
     mark_fds_allowed(ctx, ctx->env, fdsToIgnore);
 
     if (ctx->exempted_fds_count > 0) {
@@ -1031,8 +1111,10 @@ static void rz_sanitize_fds(struct zygisk_context *ctx) {
       if (newArray) {
         if (fdsToIgnore && len > 0) {
           jint *arr = (*ctx->env)->GetIntArrayElements(ctx->env, fdsToIgnore, NULL);
-          (*ctx->env)->SetIntArrayRegion(ctx->env, newArray, 0, len, arr);
-          (*ctx->env)->ReleaseIntArrayElements(ctx->env, fdsToIgnore, arr, JNI_ABORT);
+          if (arr) {
+            (*ctx->env)->SetIntArrayRegion(ctx->env, newArray, 0, len, arr);
+            (*ctx->env)->ReleaseIntArrayElements(ctx->env, fdsToIgnore, arr, JNI_ABORT);
+          }
           (*ctx->env)->DeleteLocalRef(ctx->env, fdsToIgnore);
         }
 
@@ -1085,7 +1167,15 @@ static bool load_modules_only(void) {
     return false;
   }
 
-  zygisk_modules = (struct rezygisk_module *)malloc(ms.modules_count * sizeof(struct rezygisk_module));
+  if (ms.modules_count == 0) {
+    zygisk_modules = NULL;
+    zygisk_module_length = 0;
+    free_modules(&ms);
+
+    return true;
+  }
+
+  zygisk_modules = (struct rezygisk_module *)calloc(ms.modules_count, sizeof(struct rezygisk_module));
   if (!zygisk_modules) {
     LOGE("Failed to allocate memory for modules");
 
@@ -1094,18 +1184,14 @@ static bool load_modules_only(void) {
     return false;
   }
 
+  zygisk_module_length = 0;
   for (size_t i = 0; i < ms.modules_count; i++) {
     const char *lib_path = ms.modules[i];
 
     if (!csoloader_load(&zygisk_modules[zygisk_module_length].lib, lib_path)) {
       LOGE("Failed to load module [%s]", lib_path);
 
-      /* INFO: In case a module failed to load, update the list of available modules
-           in ReZygiskd to avoid a mismatch between the loaded modules in ReZygisk
-           Zygote library and the available modules in ReZygiskd. */
-      /* TODO: Update the list of modules for ReZygisk monitor, so that it can update
-                 for WebUI. That is simply cosmetic, though. */
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
 
       continue;
     }
@@ -1116,7 +1202,7 @@ static bool load_modules_only(void) {
 
       csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
 
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
 
       continue;
     }
@@ -1130,7 +1216,7 @@ static bool load_modules_only(void) {
 
       csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
 
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
 
       continue;
     }
@@ -1206,43 +1292,24 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
              any area.
   */
   uid_t uid = *ctx->args.app->uid;
-  if (IS_ISOLATED_SERVICE(uid) && ctx->args.app->app_data_dir) {
-    /* INFO: If the app is an isolated service, we use the UID of the
-               app's process data directory, which is the UID of the
-               app itself, which root implementations actually use.
-    */
+  if (IS_ISOLATED_SERVICE(uid) && ctx->args.app->app_data_dir && *ctx->args.app->app_data_dir) {
     const char *data_dir = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, NULL);
-    if (!data_dir) {
-      LOGE("Failed to get app data directory");
-
-      return;
-    }
-
-    struct stat st;
-    if (stat(data_dir, &st) == -1) {
-      PLOGE("Failed to stat app data directory [%s]", data_dir);
+    if (data_dir) {
+      struct stat st;
+      if (stat(data_dir, &st) == 0) {
+        uid = st.st_uid;
+        LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
+      } else {
+        PLOGE("Failed to stat app data directory [%s]", data_dir);
+      }
 
       (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
-
-      return;
+    } else {
+      LOGE("Failed to get app data directory");
     }
-
-    uid = st.st_uid;
-    LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
-
-    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
   }
 
-  ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
-  /* INFO: To ensure we are really using a clean mount namespace, we use
-              the first process it as reference for clean mount namespace,
-              before it even does something, so that it will be clean yet
-              with expected mounts.
-
-           To avoid duplication, we will bypass this update_mnt_ns if we
-             are going to execute it later, as the app will be in the
-             denylist.
-  */
+  ctx->info_flags = rezygiskd_get_process_flags(uid);
   if ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
       (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
       (ctx->info_flags & PROCESS_IS_MANAGER) == 0
@@ -1250,54 +1317,14 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
     update_mnt_ns(Clean, true);
   }
 
-  if ((ctx->info_flags & PROCESS_IS_MANAGER) == PROCESS_IS_MANAGER) {
-    LOGD("Manager process detected. Notifying that Zygisk has been enabled.");
-
-
-    /* INFO: This environment variable is related to Magisk Zygisk/Manager. It
-               it used by Magisk's Zygisk to communicate to Magisk Manager whether
-               Zygisk is working or not, allowing Zygisk modules to both work properly
-               and for the manager to mark Zygisk as enabled.
-
-             However, to enhance capabilities of root managers, it is also set for
-               any other supported manager, so that, if they wish, they can recognize
-               if Zygisk is enabled.
-    */
-    setenv("ZYGISK_ENABLED", "1", 1);
-  }
-
-  /* INFO: Modules only have two "start off" points from Zygisk, preSpecialize and
-             postSpecialize. In preSpecialize, the process still has privileged
-             permissions, and therefore can execute mount/umount/setns functions.
-             If we update the mount namespace AFTER executing them, any mounts made
-             will be lost, and the process will not have access to them anymore.
-
-           In postSpecialize, while still could have its mounts modified with the
-             assistance of a Zygisk companion, it will already have the mount
-             namespace switched by then, so there won't be issues.
-
-           Knowing this, we update the mns before execution, so that they can still
-             make changes to mounts in DenyListed processes without being reverted.
-  */
   bool in_denylist = (ctx->info_flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST;
   if (in_denylist) {
     FLAG_SET(ctx, DO_REVERT_UNMOUNT);
     update_mnt_ns(Clean, false);
   }
 
-  /* INFO: Executed after setns to ensure a module can update the mounts of an
-              application without worrying about it being overwritten by setns.
-  */
   rz_run_modules_pre(ctx);
 
-  /* INFO: The modules may request that although the process is NOT in
-              the DenyList, it has its mount namespace switched to the clean
-              one.
-
-              So to ensure this behavior happens, we must also check after the
-              modules are loaded and executed, so that the modules can have
-              the chance to request it.
-  */
   if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT))
     update_mnt_ns(Clean, false);
 }
@@ -1305,21 +1332,25 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
   rz_run_modules_post(ctx);
 
-  /* INFO: Allow the process name string to be released */
-  (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+  if (ctx->process && ctx->args.app->nice_name && *ctx->args.app->nice_name) {
+    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+    ctx->process = NULL;
+  }
   g_ctx = NULL;
 }
 
 static void rz_nativeSpecializeAppProcess_pre(struct zygisk_context *ctx) {
-  ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
-  LOGV("pre specialize [%s]", ctx->process);
+  if (ctx->args.app->nice_name && *ctx->args.app->nice_name) {
+    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+  }
+  LOGV("pre specialize [%s]", ctx->process ? ctx->process : "<null>");
 
   FLAG_SET(ctx, SKIP_FD_SANITIZATION);
   rz_app_specialize_pre(ctx);
 }
 
 static void rz_nativeSpecializeAppProcess_post(struct zygisk_context *ctx) {
-  LOGV("post specialize [%s]", ctx->process);
+  LOGV("post specialize [%s]", ctx->process ? ctx->process : "<null>");
   rz_app_specialize_post(ctx);
 }
 
@@ -1346,12 +1377,15 @@ static void rz_nativeForkSystemServer_post(struct zygisk_context *ctx) {
 }
 
 static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
-  ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
-  LOGV("pre forkAndSpecialize [%s]", ctx->process);
   FLAG_SET(ctx, APP_FORK_AND_SPECIALIZE);
 
   rz_fork_pre(ctx);
   if (!is_zygote_child(ctx)) return;
+
+  if (ctx->args.app->nice_name && *ctx->args.app->nice_name) {
+    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+  }
+  LOGV("pre forkAndSpecialize [%s]", ctx->process ? ctx->process : "<null>");
 
   rz_app_specialize_pre(ctx);
   rz_sanitize_fds(ctx);
@@ -1359,7 +1393,7 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
 
 static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
-    LOGV("post forkAndSpecialize [%s]", ctx->process);
+    LOGV("post forkAndSpecialize [%s]", ctx->process ? ctx->process : "<null>");
     rz_app_specialize_post(ctx);
   }
 
@@ -1380,22 +1414,28 @@ static void rz_init(struct zygisk_context *ctx, JNIEnv *env, void *args) {
 static void rz_cleanup(struct zygisk_context *ctx) {
   g_ctx = NULL;
 
-  if (!is_zygote_child(ctx)) return;
+  if (!is_zygote_child(ctx)) {
+    pthread_mutex_destroy(&ctx->hook_info_lock);
+    return;
+  }
 
   should_unmap_zygisk = true;
 
-  /* INFO: Unhook JNI methods */
   for (size_t i = 0; i < jni_hook_list_count; i++) {
     struct jni_hook_entry *entry = &jni_hook_list[i];
     jclass jc = (*ctx->env)->FindClass(ctx->env, entry->class_name);
     if (jc) {
       if (entry->methods_count > 0 && (*ctx->env)->RegisterNatives(ctx->env, jc, entry->methods, (jint)entry->methods_count) != 0) {
+        if ((*ctx->env)->ExceptionCheck(ctx->env)) (*ctx->env)->ExceptionClear(ctx->env);
         LOGE("Failed to restore JNI hook of class [%s]", entry->class_name);
 
         should_unmap_zygisk = false;
       }
 
       (*ctx->env)->DeleteLocalRef(ctx->env, jc);
+    } else {
+      if ((*ctx->env)->ExceptionCheck(ctx->env)) (*ctx->env)->ExceptionClear(ctx->env);
+      should_unmap_zygisk = false;
     }
 
     free(entry->class_name);
@@ -1429,13 +1469,13 @@ static void rz_cleanup(struct zygisk_context *ctx) {
     plt_hook_list_count = 0;
   }
 
-  /* INFO: Strip out all API function pointers */
   for (size_t i = 0; i < zygisk_module_length; i++) {
     memset(&zygisk_modules[i], 0, sizeof(zygisk_modules[i]));
   }
 
   enable_unloader = true;
   pthread_mutex_destroy(&ctx->hook_info_lock);
+  registers_clear();
 }
 
 /* INFO: PLT hook commit helper */
@@ -1478,29 +1518,43 @@ static bool hook_unregister(const char *lib_name, const char *symbol, bool is_pr
 #define PLT_HOOK_UNREGISTER(LIB, SYM, IS_PREFIX)     \
   PLT_HOOK_UNREGISTER_SYM(LIB, #SYM, SYM, IS_PREFIX)
 
+static void unhook_strdup(void) {
+  if (hooked_strdup) {
+    if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", strdup, false)) {
+      hooked_strdup = false;
+    }
+  }
+}
+
 void hook_functions(void) {
   plti_init(&plti_ctx);
 
   plti_add_lib(&plti_ctx, "libandroid_runtime.so");
 
-  PLT_HOOK_REGISTER("libandroid_runtime.so", fork, false);
-  PLT_HOOK_REGISTER("libandroid_runtime.so", strdup, false);
-  PLT_HOOK_REGISTER("libandroid_runtime.so", property_get, false);
-  PLT_HOOK_REGISTER_SYM("libandroid_runtime.so", "_ZNK18FileDescriptorInfo14ReopenOrDetach", _ZNK18FileDescriptorInfo14ReopenOrDetach, true);
+  hooked_fork = PLT_HOOK_REGISTER("libandroid_runtime.so", fork, false);
+  hooked_strdup = PLT_HOOK_REGISTER("libandroid_runtime.so", strdup, false);
+  hooked_property_get = PLT_HOOK_REGISTER("libandroid_runtime.so", property_get, false);
+  hooked_reopen = PLT_HOOK_REGISTER_SYM("libandroid_runtime.so", "_ZNK18FileDescriptorInfo14ReopenOrDetach", _ZNK18FileDescriptorInfo14ReopenOrDetach, true);
 }
 
 static void hook_unloader(void) {
+  if (atomic_flag_test_and_set(&unloader_hooked)) return;
+
   if (!plti_add_lib(&plti_ctx, "libart.so")) {
     LOGE("Failed to add libart.so to PLTI");
+    atomic_flag_clear(&unloader_hooked);
 
     return;
   }
 
-  PLT_HOOK_REGISTER("libart.so", pthread_attr_setstacksize, false);
+  hooked_setstacksize = PLT_HOOK_REGISTER("libart.so", pthread_attr_setstacksize, false);
 
-  PLT_HOOK_UNREGISTER("libandroid_runtime.so", property_get, false);
+  if (hooked_property_get) {
+    if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", property_get, false)) {
+      hooked_property_get = false;
+    }
+  }
 
-  /* INFO: Load modules early on (before system server fork) to spread through all Zygotes */
   if (!load_modules_only()) {
     LOGE("Failed to load modules in hook_unloader");
   }
@@ -1509,8 +1563,19 @@ static void hook_unloader(void) {
 }
 
 static void unhook_functions(void) {
-  PLT_HOOK_UNREGISTER("libandroid_runtime.so", fork, false);
-  PLT_HOOK_UNREGISTER("libandroid_runtime.so", strdup, false);
-  PLT_HOOK_UNREGISTER_SYM("libandroid_runtime.so", "_ZNK18FileDescriptorInfo14ReopenOrDetach", _ZNK18FileDescriptorInfo14ReopenOrDetach, true);
-  PLT_HOOK_UNREGISTER("libart.so", pthread_attr_setstacksize, false);
+  if (hooked_fork) {
+    if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", fork, false)) hooked_fork = false;
+  }
+  if (hooked_strdup) {
+    if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", strdup, false)) hooked_strdup = false;
+  }
+  if (hooked_property_get) {
+    if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", property_get, false)) hooked_property_get = false;
+  }
+  if (hooked_reopen) {
+    if (PLT_HOOK_UNREGISTER_SYM("libandroid_runtime.so", "_ZNK18FileDescriptorInfo14ReopenOrDetach", _ZNK18FileDescriptorInfo14ReopenOrDetach, true)) hooked_reopen = false;
+  }
+  if (hooked_setstacksize) {
+    if (PLT_HOOK_UNREGISTER("libart.so", pthread_attr_setstacksize, false)) hooked_setstacksize = false;
+  }
 }

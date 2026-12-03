@@ -24,9 +24,7 @@ struct zygisk_modules {
 
 enum root_impl {
   ROOT_IMPL_NONE,
-  ROOT_IMPL_APATCH,
-  ROOT_IMPL_KERNELSU,
-  ROOT_IMPL_MAGISK
+  ROOT_IMPL_KERNELSU
 };
 
 struct rezygisk_info {
@@ -43,13 +41,13 @@ enum mount_namespace_state {
 
 #define TMP_PATH "/data/adb/rezygisk"
 
-static inline const char *rezygiskd_get_path() {
+static inline const char *rezygiskd_get_path(void) {
   return TMP_PATH;
 }
 
-bool rezygiskd_zygote_injected();
+bool rezygiskd_zygote_injected(void);
 
-uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process);
+uint32_t rezygiskd_get_process_flags(uid_t uid);
 
 void rezygiskd_get_info(struct rezygisk_info *info);
 
@@ -63,7 +61,7 @@ int rezygiskd_connect_companion(size_t index);
 
 int rezygiskd_get_module_dir(size_t index);
 
-void rezygiskd_zygote_restart();
+void rezygiskd_zygote_restart(void);
 
 bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size);
 

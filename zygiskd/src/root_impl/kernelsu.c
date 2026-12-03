@@ -1,6 +1,7 @@
 #include <string.h>
 #include <errno.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -70,7 +71,7 @@ static bool supports_manager_uid_retrieval = false;
 static bool ksu_uses_new_ksuctl = false;
 
 void ksu_get_existence(struct root_impl_state *state) {
-  char platform[PROP_VALUE_MAX];
+  char platform[PROP_VALUE_MAX] = { 0 };
   get_property("ro.board.platform", platform);
 
   /* INFO: On Waydroid, the SYS_reboot call will trigger a SIGSYS signal, resulting
@@ -92,10 +93,6 @@ void ksu_get_existence(struct root_impl_state *state) {
 
     if (version == 0) state->state = Abnormal;
     else if (version >= MIN_KSU_VERSION) {
-      /* INFO: Some custom kernels for custom ROMs have pre-installed KernelSU.
-              Some users don't want to use KernelSU, but, for example, Magisk.
-              This if allows this to happen, as it checks if "ksud" exists,
-              which in case it doesn't, it won't be considered as supported. */
       if (access("/data/adb/ksu/bin/ksud", F_OK) == -1) {
         LOGW("KernelSU %d detected, but ksud not found.", version);
 
@@ -107,6 +104,7 @@ void ksu_get_existence(struct root_impl_state *state) {
       state->state = Supported;
 
       char mode[16] = { 0 };
+      reply_ok = 0;
       prctl(KSU_INSTALL_MAGIC1, CMD_HOOK_MODE, mode, NULL, &reply_ok);
 
       if (mode[0] != '\0') state->variant = KNext;
@@ -117,10 +115,11 @@ void ksu_get_existence(struct root_impl_state *state) {
       /* INFO: CMD_GET_MANAGER_UID is a KernelSU Next feature, however we won't
                 limit to KernelSU Next only in case other forks wish to implement
                 it. */
+      reply_ok = 0;
       prctl(KSU_INSTALL_MAGIC1, CMD_GET_MANAGER_UID, NULL, NULL, &reply_ok);
 
       if (reply_ok == KSU_INSTALL_MAGIC1) {
-        LOGI("KernelSU implementation supports CMD_GET_MANAGER_UID.\n");
+        LOGI("KernelSU implementation supports CMD_GET_MANAGER_UID.");
 
         supports_manager_uid_retrieval = true;
       }
@@ -131,9 +130,12 @@ void ksu_get_existence(struct root_impl_state *state) {
     return;
   }
 
+  fcntl(ksu_fd, F_SETFD, FD_CLOEXEC);
+
   if (access("/data/adb/ksu/bin/ksud", F_OK) == -1) {
     LOGW("KernelSU (ioctl) detected, but ksud not found.");
 
+    ksu_cleanup();
     state->state = Inexistent;
 
     return;
@@ -148,7 +150,7 @@ void ksu_get_existence(struct root_impl_state *state) {
 
   /* INFO: Tell KernelSU to not umount, and let us handle it */
   if (ioctl(ksu_fd, KSU_IOCTL_SET_FEATURE, &cmd) == -1) {
-    LOGW("Failed to ioctl KSU_IOCTL_SET_FEATURE: %s\n", strerror(errno));
+    LOGW("Failed to ioctl KSU_IOCTL_SET_FEATURE: %s", strerror(errno));
 
     /* INFO: Not a fatal error, just log and continue */
   }
@@ -159,6 +161,7 @@ void ksu_get_existence(struct root_impl_state *state) {
   if (hook_mode_cmd.mode[0] != '\0') state->variant = KNext;
   else state->variant = KOfficial;
 
+  variant = state->variant;
   state->state = Supported;
 }
 
@@ -225,7 +228,9 @@ bool ksu_uid_is_manager(uid_t uid) {
       uid_t manager_uid = 0;
       prctl(KSU_INSTALL_MAGIC1, CMD_GET_MANAGER_UID, &manager_uid, NULL, &reply_ok);
 
-      return APP_ID(uid) == APP_ID(manager_uid);
+      if (reply_ok == KSU_INSTALL_MAGIC1 && manager_uid != 0 && manager_uid != (uid_t)-1) {
+        return APP_ID(uid) == APP_ID(manager_uid);
+      }
     }
 
     uid_t manager_uid = uid_from_pkg(ksu_manager_pkgs[variant]);
@@ -239,12 +244,14 @@ bool ksu_uid_is_manager(uid_t uid) {
   }
 
   /* INFO: If it uses ioctl, it already has support to get manager UID operation */
-  struct ksu_get_manager_uid_cmd cmd;
+  struct ksu_get_manager_uid_cmd cmd = { 0 };
   if (ioctl(ksu_fd, KSU_IOCTL_GET_MANAGER_UID, &cmd) == -1) {
-    LOGE("Failed to ioctl KSU_IOCTL_GET_MANAGER_UID: %s\n", strerror(errno));
+    LOGE("Failed to ioctl KSU_IOCTL_GET_MANAGER_UID: %s", strerror(errno));
 
     return false;
   }
+
+  if (cmd.uid == 0 || cmd.uid == (uint32_t)-1) return false;
 
   /* INFO: KernelSU's IOCTL command already returns the app_id. */
   return APP_ID(uid) == cmd.uid;

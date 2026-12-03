@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,6 @@
 #include <poll.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
-#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -52,116 +52,52 @@ void get_property(const char *restrict name, char *restrict output) {
   __system_property_get(name, output);
 }
 
-void set_socket_create_context(const char *restrict context) {
-  FILE *sockcreate = fopen("/proc/thread-self/attr/sockcreate", "w");
-  if (sockcreate == NULL) {
-    LOGE("Failed to open sockcreate with %d: %s. Retrying with tid.", errno, strerror(errno));
+static bool write_attr_file(const char *path, const char *context) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd == -1) return false;
 
-    goto fail;
-  }
+  const char *data = context ? context : "";
+  size_t len = context ? strlen(context) : 0;
+  ssize_t ret = TEMP_FAILURE_RETRY(write(fd, data, len));
+  int saved_errno = errno;
+  close(fd);
+  errno = saved_errno;
 
-  if (fwrite(context, 1, strlen(context), sockcreate) != strlen(context)) {
-    LOGE("Failed to write to sockcreate with %d: %s. Retrying with tid.", errno, strerror(errno));
-
-    fclose(sockcreate);
-
-    goto fail;
-  }
-
-  fclose(sockcreate);
-
-  return;
-
-  fail:
-    ;
-    char path[PATH_MAX];
-    snprintf(path, PATH_MAX, "/proc/self/task/%d/attr/sockcreate", gettid());
-
-    sockcreate = fopen(path, "w");
-    if (sockcreate == NULL) {
-      LOGE("Failed to open tid sockcreate with %d: %s", errno, strerror(errno));
-
-      return;
-    }
-
-    if (fwrite(context, 1, strlen(context), sockcreate) != strlen(context)) {
-      LOGE("Failed to write to tid sockcreate with %d: %s", errno, strerror(errno));
-
-      return;
-    }
-
-    fclose(sockcreate);
+  return ret == (ssize_t)len;
 }
 
-static bool get_current_attr(char *restrict output, size_t size) {
-  FILE *current = fopen("/proc/self/attr/current", "r");
-  if (current == NULL) {
-    LOGE("fopen: %s", strerror(errno));
+void set_socket_create_context(const char *restrict context) {
+  if (write_attr_file("/proc/thread-self/attr/sockcreate", context)) return;
 
-    return false;
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "/proc/self/task/%d/attr/sockcreate", gettid());
+  if (!write_attr_file(path, context)) {
+    LOGE("Failed to write to sockcreate with %d: %s", errno, strerror(errno));
   }
-
-  size_t ret = fread(output, 1, size, current);
-  if (ferror(current)) {
-    LOGE("fread: %s", strerror(errno));
-
-    fclose(current);
-
-    return false;
-  }
-
-  output[ret] = '\0';
-
-  fclose(current);
-
-  return true;
 }
 
 void unix_datagram_sendto(const char *restrict path, const void *restrict buf, size_t len) {
-  char current_attr[PATH_MAX];
-  if (!get_current_attr(current_attr, sizeof(current_attr))) {
-    LOGE("Failed to get current attribute");
-
-    return;
-  }
-
-  set_socket_create_context(current_attr);
-
   struct sockaddr_un addr = {
     .sun_family = AF_UNIX
   };
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  int n = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+  if (n < 0 || (size_t)n >= sizeof(addr.sun_path)) {
+    LOGE("Datagram socket path too long");
 
-  int socket_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    return;
+  }
+
+  int socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (socket_fd == -1) {
     LOGE("socket: %s", strerror(errno));
 
-    set_socket_create_context("u:r:zygote:s0");
-
     return;
   }
 
-  if (connect(socket_fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-    LOGE("connect: %s", strerror(errno));
-
-    close(socket_fd);
-
-    set_socket_create_context("u:r:zygote:s0");
-
-    return;
-  }
-
-  if (sendto(socket_fd, buf, len, 0, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
+  socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)n + 1);
+  if (TEMP_FAILURE_RETRY(sendto(socket_fd, buf, len, MSG_NOSIGNAL, (struct sockaddr *)&addr, addr_len)) == -1) {
     LOGE("sendto: %s", strerror(errno));
-
-    close(socket_fd);
-
-    set_socket_create_context("u:r:zygote:s0");
-
-    return;
   }
-
-  set_socket_create_context("u:r:zygote:s0");
 
   close(socket_fd);
 }
@@ -177,7 +113,7 @@ int unix_listener_from_path(const char *restrict path) {
     return -1;
   }
 
-  int socket_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (socket_fd == -1) {
     LOGE("socket: %s", strerror(errno));
 
@@ -187,7 +123,13 @@ int unix_listener_from_path(const char *restrict path) {
   struct sockaddr_un addr = {
     .sun_family = AF_UNIX
   };
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  int n = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+  if (n < 0 || (size_t)n >= sizeof(addr.sun_path)) {
+    LOGE("Listener socket path too long");
+    close(socket_fd);
+
+    return -1;
+  }
 
   if (bind(socket_fd, (struct sockaddr *)&addr, sizeof(struct sockaddr_un)) == -1) {
     LOGE("bind: %s", strerror(errno));
@@ -197,7 +139,7 @@ int unix_listener_from_path(const char *restrict path) {
     return -1;
   }
 
-  if (listen(socket_fd, 2) == -1) {
+  if (listen(socket_fd, SOMAXCONN) == -1) {
     LOGE("listen: %s", strerror(errno));
 
     close(socket_fd);
@@ -205,14 +147,46 @@ int unix_listener_from_path(const char *restrict path) {
     return -1;
   }
 
-  if (chcon(path, "u:object_r:zygisk_file:s0") == -1)
+  if (chcon(path, "u:object_r:sys_ipc_file:s0") == -1) {
     LOGW("chcon (non-fatal): %s", strerror(errno));
+  }
 
   return socket_fd;
 }
 
+static ssize_t write_full(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t total = 0;
+
+  while (total < len) {
+    ssize_t n = TEMP_FAILURE_RETRY(write(fd, p + total, len - total));
+    if (n <= 0) return -1;
+
+    total += (size_t)n;
+  }
+
+  return (ssize_t)total;
+}
+
+static ssize_t read_full(int fd, void *buf, size_t len) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t total = 0;
+
+  while (total < len) {
+    ssize_t n = TEMP_FAILURE_RETRY(read(fd, p + total, len - total));
+    if (n < 0) return -1;
+    if (n == 0) break;
+
+    total += (size_t)n;
+  }
+
+  return (ssize_t)total;
+}
+
 ssize_t write_fd(int fd, int sendfd) {
   char cmsgbuf[CMSG_SPACE(sizeof(int))];
+  memset(cmsgbuf, 0, sizeof(cmsgbuf));
+
   char buf[1] = { 0 };
 
   struct iovec iov = {
@@ -234,7 +208,7 @@ ssize_t write_fd(int fd, int sendfd) {
 
   memcpy(CMSG_DATA(cmsg), &sendfd, sizeof(int));
 
-  ssize_t ret = sendmsg(fd, &msg, 0);
+  ssize_t ret = TEMP_FAILURE_RETRY(sendmsg(fd, &msg, MSG_NOSIGNAL));
   if (ret == -1) {
     LOGE("sendmsg: %s", strerror(errno));
 
@@ -246,11 +220,12 @@ ssize_t write_fd(int fd, int sendfd) {
 
 int read_fd(int fd) {
   char cmsgbuf[CMSG_SPACE(sizeof(int))];
+  memset(cmsgbuf, 0, sizeof(cmsgbuf));
 
-  int cnt = 1;
+  char buf[1] = { 0 };
   struct iovec iov = {
-    .iov_base = &cnt,
-    .iov_len = sizeof(cnt)
+    .iov_base = buf,
+    .iov_len = sizeof(buf)
   };
 
   struct msghdr msg = {
@@ -260,9 +235,9 @@ int read_fd(int fd) {
     .msg_controllen = sizeof(cmsgbuf)
   };
 
-  ssize_t ret = recvmsg(fd, &msg, MSG_WAITALL);
-  if (ret == -1) {
-    LOGE("recvmsg: %s", strerror(errno));
+  ssize_t ret = TEMP_FAILURE_RETRY(recvmsg(fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC));
+  if (ret <= 0) {
+    if (ret == -1) LOGE("recvmsg: %s", strerror(errno));
 
     return -1;
   }
@@ -273,9 +248,17 @@ int read_fd(int fd) {
   for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
     if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(sizeof(int))) continue;
 
-    memcpy(&sendfd, CMSG_DATA(cmsg), sizeof(int));
-
-    break;
+    size_t nfds = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    const unsigned char *data = CMSG_DATA(cmsg);
+    for (size_t i = 0; i < nfds; i++) {
+      int rfd = -1;
+      memcpy(&rfd, data + i * sizeof(int), sizeof(int));
+      if (sendfd == -1) {
+        sendfd = rfd;
+      } else if (rfd >= 0) {
+        close(rfd);
+      }
+    }
   }
 
   if (sendfd == -1) {
@@ -287,14 +270,14 @@ int read_fd(int fd) {
   return sendfd;
 }
 
-#define write_func(type)                    \
-  ssize_t write_## type(int fd, type val) { \
-    return write(fd, &val, sizeof(type));   \
+#define write_func(type)                             \
+  ssize_t write_## type(int fd, type val) {          \
+    return write_full(fd, &val, sizeof(type));       \
   }
 
-#define read_func(type)                     \
-  ssize_t read_## type(int fd, type *val) { \
-    return read(fd, val, sizeof(type));     \
+#define read_func(type)                              \
+  ssize_t read_## type(int fd, type *val) {          \
+    return read_full(fd, val, sizeof(type));         \
   }
 
 write_func(size_t)
@@ -308,15 +291,17 @@ read_func(uint8_t)
 
 ssize_t write_string(int fd, const char *restrict str) {
   size_t str_len = strlen(str);
-  ssize_t written_bytes = write(fd, &str_len, sizeof(size_t));
-  if (written_bytes != sizeof(size_t)) {
+  ssize_t written_bytes = write_full(fd, &str_len, sizeof(size_t));
+  if (written_bytes != (ssize_t)sizeof(size_t)) {
     LOGE("Failed to write string length: Not all bytes were written (%zd != %zu).", written_bytes, sizeof(size_t));
 
     return -1;
   }
 
-  written_bytes = write(fd, str, str_len);
-  if ((size_t)written_bytes != str_len) {
+  if (str_len == 0) return 0;
+
+  written_bytes = write_full(fd, str, str_len);
+  if (written_bytes != (ssize_t)str_len) {
     LOGE("Failed to write string: Not all bytes were written.");
 
     return -1;
@@ -326,8 +311,10 @@ ssize_t write_string(int fd, const char *restrict str) {
 }
 
 ssize_t read_string(int fd, char *restrict buf, size_t buf_size) {
+  if (buf_size == 0) return -1;
+
   size_t str_len = 0;
-  ssize_t read_bytes = read(fd, &str_len, sizeof(size_t));
+  ssize_t read_bytes = read_full(fd, &str_len, sizeof(size_t));
   if (read_bytes != (ssize_t)sizeof(size_t)) {
     LOGE("Failed to read string length: Not all bytes were read (%zd != %zu).", read_bytes, sizeof(size_t));
 
@@ -340,64 +327,20 @@ ssize_t read_string(int fd, char *restrict buf, size_t buf_size) {
     return -1;
   }
 
-  read_bytes = read(fd, buf, str_len);
-  if (read_bytes != (ssize_t)str_len) {
-    LOGE("Failed to read string: Promised bytes doesn't exist (%zd != %zu).", read_bytes, str_len);
+  if (str_len > 0) {
+    read_bytes = read_full(fd, buf, str_len);
+    if (read_bytes != (ssize_t)str_len) {
+      LOGE("Failed to read string: Promised bytes doesn't exist (%zd != %zu).", read_bytes, str_len);
 
-    return -1;
+      return -1;
+    }
+  } else {
+    read_bytes = 0;
   }
 
-  if (str_len > 0) buf[str_len] = '\0';
+  buf[str_len] = '\0';
 
   return read_bytes;
-}
-
-/* INFO: Cannot use restrict here as execv does not have restrict */
-bool exec_command(char *restrict buf, size_t len, const char *restrict file, const char *const argv[]) {
-  int link[2];
-  pid_t pid;
-
-  if (pipe(link) == -1) {
-    LOGE("pipe: %s", strerror(errno));
-
-    return false;
-  }
-
-  if ((pid = fork()) == -1) {
-    LOGE("fork: %s", strerror(errno));
-
-    close(link[0]);
-    close(link[1]);
-
-    return false;
-  }
-
-  if (pid == 0) {
-    dup2(link[1], STDOUT_FILENO);
-    close(link[0]);
-    close(link[1]);
-
-    /* NOTE: Sonarlint complains about a const qualifier drop here (c:S859),
-               but this cast is deliberate and unavoidable.
-    */
-    execv(file, (char *const *)argv);
-
-    LOGE("execv failed: %s", strerror(errno));
-    _exit(1);
-  } else {
-    close(link[1]);
-
-    ssize_t nbytes = read(link[0], buf, len);
-    if (nbytes > 0) buf[nbytes - 1] = '\0';
-    /* INFO: If something went wrong, at least we must ensure it is NULL-terminated */
-    else buf[0] = '\0';
-
-    wait(NULL);
-
-    close(link[0]);
-  }
-
-  return true;
 }
 
 bool check_unix_socket(int fd, bool block) {
@@ -408,77 +351,31 @@ bool check_unix_socket(int fd, bool block) {
   };
 
   int timeout = block ? -1 : 0;
-  if (poll(&pfd, 1, timeout) == -1) {
+  int rc;
+  do {
+    rc = poll(&pfd, 1, timeout);
+  } while (rc == -1 && errno == EINTR);
+
+  if (rc == -1) {
     LOGE("poll: %s", strerror(errno));
 
     return false;
   }
 
-  return pfd.revents & ~POLLIN ? false : true;
-}
-
-/* INFO: Cannot use restrict here as execv does not have restrict */
-int non_blocking_execv(const char *restrict file, char *const argv[]) {
-  int link[2];
-  pid_t pid;
-
-  if (pipe(link) == -1) {
-    LOGE("pipe: %s", strerror(errno));
-
-    return -1;
-  }
-
-  if ((pid = fork()) == -1) {
-    LOGE("fork: %s", strerror(errno));
-
-    close(link[0]);
-    close(link[1]);
-
-    return -1;
-  }
-
-  if (pid == 0) {
-    dup2(link[1], STDOUT_FILENO);
-    close(link[0]);
-    close(link[1]);
-
-    execv(file, argv);
-
-    _exit(1);
-  } else {
-    close(link[1]);
-
-    return link[0];
-  }
-
-  return -1;
+  return (pfd.revents & ~POLLIN) ? false : true;
 }
 
 void stringify_root_impl_name(struct root_impl impl, char *restrict output) {
   switch (impl.impl) {
-    case None: {
-      strcpy(output, "None");
-
-      break;
-    }
-    case Multiple: {
-      strcpy(output, "Multiple");
-
-      break;
-    }
     case KernelSU: {
       if (impl.variant == KOfficial) strcpy(output, "KernelSU");
       else strcpy(output, "KernelSU Next");
 
       break;
     }
-    case APatch: {
-      strcpy(output, "APatch");
-
-      break;
-    }
-    case Magisk: {
-      strcpy(output, "Magisk");
+    case None:
+    default: {
+      strcpy(output, "None");
 
       break;
     }
@@ -486,20 +383,9 @@ void stringify_root_impl_name(struct root_impl impl, char *restrict output) {
 }
 
 struct mountinfo {
-  unsigned int id;
-  unsigned int parent;
-  dev_t device;
   char *root;
   char *target;
-  char *vfs_option;
-  struct {
-      unsigned int shared;
-      unsigned int master;
-      unsigned int propagate_from;
-  } optional;
-  char *type;
   char *source;
-  char *fs_option;
 };
 
 struct mountinfos {
@@ -507,32 +393,21 @@ struct mountinfos {
   size_t length;
 };
 
-char *strndup(const char *restrict str, size_t length) {
-  char *restrict copy = malloc(length + 1);
-  if (copy == NULL) return NULL;
-
-  memcpy(copy, str, length);
-  copy[length] = '\0';
-
-  return copy;
-}
-
-void free_mounts(struct mountinfos *restrict mounts) {
+static void free_mounts(struct mountinfos *restrict mounts) {
   for (size_t i = 0; i < mounts->length; i++) {
     free(mounts->mounts[i].root);
     free(mounts->mounts[i].target);
-    free(mounts->mounts[i].vfs_option);
-    free(mounts->mounts[i].type);
     free(mounts->mounts[i].source);
-    free(mounts->mounts[i].fs_option);
   }
 
   free(mounts->mounts);
+  mounts->mounts = NULL;
+  mounts->length = 0;
 }
 
-bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mounts) {
+static bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mounts) {
   char path[PATH_MAX];
-  snprintf(path, PATH_MAX, "/proc/%s/mountinfo", pid);
+  snprintf(path, sizeof(path), "/proc/%s/mountinfo", pid);
 
   FILE *mountinfo = fopen(path, "r");
   if (mountinfo == NULL) {
@@ -541,118 +416,71 @@ bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mount
     return false;
   }
 
-  char line[PATH_MAX];
+  char *line = NULL;
+  size_t line_cap = 0;
   size_t i = 0;
+  size_t cap = 0;
 
   mounts->mounts = NULL;
   mounts->length = 0;
 
-  while (fgets(line, sizeof(line), mountinfo) != NULL) {
+  while (getline(&line, &line_cap, mountinfo) != -1) {
     int root_start = 0, root_end = 0;
     int target_start = 0, target_end = 0;
-    int vfs_option_start = 0, vfs_option_end = 0;
-    int type_start = 0, type_end = 0;
     int source_start = 0, source_end = 0;
-    int fs_option_start = 0, fs_option_end = 0;
-    int optional_start = 0, optional_end = 0;
-    unsigned int id, parent, maj, min;
-    sscanf(line,
-      "%u "           /* INFO: id */
-      "%u "           /* INFO: parent id */
-      "%u:%u "        /* INFO: maj:min */
-      "%n%*s%n "      /* INFO: mountroot */
-      "%n%*s%n "      /* INFO:target */
-      "%n%*s%n"       /* INFO: vfs options (fs-independent) */
-      "%n%*[^-]%n - " /* INFO: optional fields */
-      "%n%*s%n "      /* INFO: FS type */
-      "%n%*s%n "      /* INFO: source */
-      "%n%*s%n",      /* INFO: fs options (fs specific) */
-      &id, &parent, &maj, &min, &root_start, &root_end, &target_start,
-      &target_end, &vfs_option_start, &vfs_option_end,
-      &optional_start, &optional_end, &type_start, &type_end,
-      &source_start, &source_end, &fs_option_start, &fs_option_end);
+    int end_pos = 0;
+    unsigned int id = 0, parent = 0, maj = 0, min = 0;
 
-    struct mountinfo *tmp_mounts = (struct mountinfo *)realloc(mounts->mounts, (i + 1) * sizeof(struct mountinfo));
-    if (!tmp_mounts) {
-      LOGE("Failed to allocate memory for mounts->mounts");
+    int matched = sscanf(line,
+      "%u %u %u:%u "
+      "%n%*s%n "
+      "%n%*s%n "
+      "%*s"
+      "%*[^-] - "
+      "%*s "
+      "%n%*s%n "
+      "%*s%n",
+      &id, &parent, &maj, &min,
+      &root_start, &root_end,
+      &target_start, &target_end,
+      &source_start, &source_end,
+      &end_pos);
 
-      goto cleanup_mount_allocs;
-    }
-    mounts->mounts = tmp_mounts;
-
-    unsigned int shared = 0;
-    unsigned int master = 0;
-    unsigned int propagate_from = 0;
-    if (strstr(line + optional_start, "shared:")) {
-      shared = (unsigned int)atoi(strstr(line + optional_start, "shared:") + 7);
+    if (matched != 4 || end_pos == 0 ||
+        root_end < root_start || target_end < target_start || source_end < source_start) {
+      continue;
     }
 
-    if (strstr(line + optional_start, "master:")) {
-      master = (unsigned int)atoi(strstr(line + optional_start, "master:") + 7);
+    if (i == cap) {
+      size_t new_cap = cap ? cap * 2 : 64;
+      struct mountinfo *tmp = realloc(mounts->mounts, new_cap * sizeof(struct mountinfo));
+      if (!tmp) {
+        LOGE("Failed to allocate memory for mounts->mounts");
+
+        goto cleanup_mount_allocs;
+      }
+      mounts->mounts = tmp;
+      cap = new_cap;
     }
 
-    if (strstr(line + optional_start, "propagate_from:")) {
-      propagate_from = (unsigned int)atoi(strstr(line + optional_start, "propagate_from:") + 15);
-    }
-
-    mounts->mounts[i].id = id;
-    mounts->mounts[i].parent = parent;
-    mounts->mounts[i].device = (dev_t)(makedev(maj, min));
     mounts->mounts[i].root = strndup(line + root_start, (size_t)(root_end - root_start));
-    if (mounts->mounts[i].root == NULL) {
-      LOGE("Failed to allocate memory for root");
+    if (mounts->mounts[i].root == NULL) goto cleanup_mount_allocs;
 
-      goto cleanup_mount_allocs;
-    }
     mounts->mounts[i].target = strndup(line + target_start, (size_t)(target_end - target_start));
-    if (mounts->mounts[i].target == NULL) {
-      LOGE("Failed to allocate memory for target");
+    if (mounts->mounts[i].target == NULL) goto cleanup_root;
 
-      goto cleanup_root;
-    }
-    mounts->mounts[i].vfs_option = strndup(line + vfs_option_start, (size_t)(vfs_option_end - vfs_option_start));
-    if (mounts->mounts[i].vfs_option == NULL) {
-      LOGE("Failed to allocate memory for vfs_option");
-
-      goto cleanup_target;
-    }
-    mounts->mounts[i].optional.shared = shared;
-    mounts->mounts[i].optional.master = master;
-    mounts->mounts[i].optional.propagate_from = propagate_from;
-    mounts->mounts[i].type = strndup(line + type_start, (size_t)(type_end - type_start));
-    if (mounts->mounts[i].type == NULL) {
-      LOGE("Failed to allocate memory for type");
-
-      goto cleanup_vfs_option;
-    }
     mounts->mounts[i].source = strndup(line + source_start, (size_t)(source_end - source_start));
-    if (mounts->mounts[i].source == NULL) {
-      LOGE("Failed to allocate memory for source");
-
-      goto cleanup_type;
-    }
-    mounts->mounts[i].fs_option = strndup(line + fs_option_start, (size_t)(fs_option_end - fs_option_start));
-    if (mounts->mounts[i].fs_option == NULL) {
-      LOGE("Failed to allocate memory for fs_option");
-
-      goto cleanup_source;
-    }
+    if (mounts->mounts[i].source == NULL) goto cleanup_target;
 
     i++;
-
     continue;
 
-    cleanup_source:
-      free(mounts->mounts[i].source);
-    cleanup_type:
-      free(mounts->mounts[i].type);
-    cleanup_vfs_option:
-      free(mounts->mounts[i].vfs_option);
     cleanup_target:
       free(mounts->mounts[i].target);
     cleanup_root:
       free(mounts->mounts[i].root);
     cleanup_mount_allocs:
+      free(line);
       fclose(mountinfo);
 
       mounts->length = i;
@@ -661,6 +489,7 @@ bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mount
       return false;
   }
 
+  free(line);
   fclose(mountinfo);
 
   mounts->length = i;
@@ -668,10 +497,7 @@ bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mount
   return true;
 }
 
-bool umount_root(struct root_impl impl) {
-  /* INFO: We are already in the target pid mount namespace, so actually,
-             when we use self here, we meant its pid.
-  */
+static bool umount_root(void) {
   struct mountinfos mounts;
   if (!parse_mountinfo("self", &mounts)) {
     LOGE("Failed to parse mountinfo");
@@ -679,11 +505,7 @@ bool umount_root(struct root_impl impl) {
     return false;
   }
 
-  const char *source_name = "magisk";
-  if (impl.impl == KernelSU) source_name = "KSU";
-  else if (impl.impl == APatch) source_name = "APatch";
-
-  LOGI("[%s] Unmounting root", source_name);
+  LOGI("[KSU] Unmounting root");
 
   char **targets_to_unmount = NULL;
   size_t num_targets = 0;
@@ -692,48 +514,43 @@ bool umount_root(struct root_impl impl) {
     struct mountinfo mount = mounts.mounts[i];
 
     bool should_unmount = false;
-    if (strcmp(mount.source, source_name) == 0 || (impl.impl == Magisk && strcmp(mount.source, "worker") == 0)) should_unmount = true;
-    if (strncmp(mount.target, "/data/adb/modules", strlen("/data/adb/modules")) == 0) should_unmount = true;
-    if (strncmp(mount.root, "/adb/modules/", strlen("/adb/modules/")) == 0) should_unmount = true;
+    if (strcmp(mount.source, "KSU") == 0) should_unmount = true;
+    else if (strncmp(mount.target, "/data/adb/modules", sizeof("/data/adb/modules") - 1) == 0) should_unmount = true;
+    else if (strncmp(mount.root, "/adb/modules/", sizeof("/adb/modules/") - 1) == 0) should_unmount = true;
 
     if (!should_unmount) continue;
 
-    char **tmp_targets = realloc(targets_to_unmount, (num_targets + 1) * sizeof(char*));
+    char **tmp_targets = realloc(targets_to_unmount, (num_targets + 1) * sizeof(char *));
     if (tmp_targets == NULL) {
-      LOGE("[%s] Failed to allocate memory for targets_to_unmount", source_name);
+      LOGE("[KSU] Failed to allocate memory for targets_to_unmount");
 
       free(targets_to_unmount);
-
       free_mounts(&mounts);
 
       return false;
     }
     targets_to_unmount = tmp_targets;
-
-    num_targets++;
-
-    targets_to_unmount[num_targets - 1] = mount.target;
+    targets_to_unmount[num_targets++] = mount.target;
   }
 
   for (size_t i = num_targets; i > 0; i--) {
     const char *target = targets_to_unmount[i - 1];
     if (umount2(target, MNT_DETACH) == -1) {
-      LOGE("[%s] Failed to unmount %s: %s", source_name, target, strerror(errno));
+      LOGE("[KSU] Failed to unmount %s: %s", target, strerror(errno));
 
       continue;
     }
 
-    LOGI("[%s] Unmounted %s", source_name, target);
+    LOGI("[KSU] Unmounted %s", target);
   }
 
   free(targets_to_unmount);
-
   free_mounts(&mounts);
 
   return true;
 }
 
-int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl impl) {
+int save_mns_fd(int pid, enum MountNamespaceState mns_state) {
   static int clean_namespace_fd = -1;
   static int mounted_namespace_fd = -1;
 
@@ -741,7 +558,7 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   if (mns_state == Mounted && mounted_namespace_fd != -1) return mounted_namespace_fd;
 
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == -1) {
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == -1) {
     LOGE("socketpair: %s", strerror(errno));
 
     return -1;
@@ -763,29 +580,39 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   if (fork_pid == 0) {
     close(socket_parent);
 
-    if (switch_mount_namespace(pid) == false) {
+    if (!switch_mount_namespace(pid)) {
       LOGE("Failed to switch mount namespace");
 
-      if (write_uint8_t(socket_child, 0) == -1)
+      if (write_uint8_t(socket_child, 0) != (ssize_t)sizeof(uint8_t)) {
         LOGE("Failed to write to socket_child: %s", strerror(errno));
+      }
 
       goto finalize_mns_fork;
     }
 
     if (mns_state == Clean) {
-      unshare(CLONE_NEWNS);
+      if (unshare(CLONE_NEWNS) == -1) {
+        LOGE("unshare(CLONE_NEWNS): %s", strerror(errno));
 
-      if (!umount_root(impl)) {
+        if (write_uint8_t(socket_child, 0) != (ssize_t)sizeof(uint8_t)) {
+          LOGE("Failed to write to socket_child: %s", strerror(errno));
+        }
+
+        goto finalize_mns_fork;
+      }
+
+      if (!umount_root()) {
         LOGE("Failed to umount root");
 
-        if (write_uint8_t(socket_child, 0) == -1)
+        if (write_uint8_t(socket_child, 0) != (ssize_t)sizeof(uint8_t)) {
           LOGE("Failed to write to socket_child: %s", strerror(errno));
+        }
 
         goto finalize_mns_fork;
       }
     }
 
-    if (write_uint8_t(socket_child, 1) == -1) {
+    if (write_uint8_t(socket_child, 1) != (ssize_t)sizeof(uint8_t)) {
       LOGE("Failed to write to socket_child: %s", strerror(errno));
 
       close(socket_child);
@@ -794,8 +621,9 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
     }
 
     uint8_t has_opened = 0;
-    if (read_uint8_t(socket_child, &has_opened) == -1)
+    if (read_uint8_t(socket_child, &has_opened) != (ssize_t)sizeof(uint8_t)) {
       LOGE("Failed to read from socket_child: %s", strerror(errno));
+    }
 
     finalize_mns_fork:
       close(socket_child);
@@ -805,55 +633,44 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
 
   close(socket_child);
 
+  int ns_fd = -1;
   uint8_t has_succeeded = 0;
-  if (read_uint8_t(socket_parent, &has_succeeded) == -1) {
+  if (read_uint8_t(socket_parent, &has_succeeded) != (ssize_t)sizeof(uint8_t)) {
     LOGE("Failed to read from socket_parent: %s", strerror(errno));
 
-    close(socket_parent);
-
-    return -1;
+    goto fail_parent;
   }
 
   if (!has_succeeded) {
-    LOGE("Failed to umount root");
+    LOGE("Failed to prepare mount namespace");
 
-    close(socket_parent);
-
-    return -1;
+    goto fail_parent;
   }
 
   char ns_path[PATH_MAX];
-  snprintf(ns_path, PATH_MAX, "/proc/%d/ns/mnt", fork_pid);
+  snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/mnt", fork_pid);
 
-  int ns_fd = open(ns_path, O_RDONLY);
+  ns_fd = open(ns_path, O_RDONLY | O_CLOEXEC);
   if (ns_fd == -1) {
     LOGE("open: %s", strerror(errno));
 
-    close(socket_parent);
-
-    return -1;
+    goto fail_parent;
   }
 
   uint8_t opened_signal = 1;
-  if (write_uint8_t(socket_parent, opened_signal) == -1) {
+  if (write_uint8_t(socket_parent, opened_signal) != (ssize_t)sizeof(uint8_t)) {
     LOGE("Failed to write to socket_parent: %s", strerror(errno));
 
-    close(ns_fd);
-    close(socket_parent);
-
-    return -1;
+    goto fail_parent;
   }
 
-  if (close(socket_parent) == -1) {
-    LOGE("Failed to close socket_parent: %s", strerror(errno));
+  close(socket_parent);
+  socket_parent = -1;
 
-    close(ns_fd);
-
-    return -1;
-  }
-
-  if (waitpid(fork_pid, NULL, 0) == -1) {
+  if (TEMP_FAILURE_RETRY(waitpid(fork_pid, NULL, 0)) == -1) {
     LOGE("waitpid: %s", strerror(errno));
+
+    close(ns_fd);
 
     return -1;
   }
@@ -862,4 +679,11 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   else if (mns_state == Mounted) mounted_namespace_fd = ns_fd;
 
   return ns_fd;
+
+fail_parent:
+  if (ns_fd != -1) close(ns_fd);
+  if (socket_parent != -1) close(socket_parent);
+  TEMP_FAILURE_RETRY(waitpid(fork_pid, NULL, 0));
+
+  return -1;
 }

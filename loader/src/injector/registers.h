@@ -46,10 +46,8 @@
     );
   }
 #elif defined(__arm__)
-  /* INFO: In ARM32, we clear the following registers:
-             NEON: q0, q1, q2, q3
-             GPR : r0, r1, r2, r3, r12 (ip)
-  */
+  /* INFO: In ARM32, clear caller-saved GPRs and q0..q3 when NEON is enabled
+             (avoiding q8..q15 which SIGILL on VFPv3-D16 cores). */
   __attribute__((always_inline))
   static inline void registers_clear(void) {
     __asm__ volatile(
@@ -58,21 +56,16 @@
       "mov r2, #0\n"
       "mov r3, #0\n"
       "mov ip, #0\n"
-      "veor q0, q0, q0\n"
-      "veor q1, q1, q1\n"
-      "veor q2, q2, q2\n"
-      "veor q3, q3, q3\n"
-      "veor q8, q8, q8\n"
-      "veor q9, q9, q9\n"
-      "veor q10, q10, q10\n"
-      "veor q11, q11, q11\n"
-      "veor q12, q12, q12\n"
-      "veor q13, q13, q13\n"
-      "veor q14, q14, q14\n"
-      "veor q15, q15, q15\n"
-      : : : "r0","r1","r2","r3","ip",
-            "q0","q1","q2","q3","q8","q9","q10","q11",
-            "q12","q13","q14","q15"
+      #ifdef __ARM_NEON
+        "veor q0, q0, q0\n"
+        "veor q1, q1, q1\n"
+        "veor q2, q2, q2\n"
+        "veor q3, q3, q3\n"
+      #endif
+      : : : "r0","r1","r2","r3","ip"
+      #ifdef __ARM_NEON
+            ,"q0","q1","q2","q3"
+      #endif
     );
   }
 #elif defined(__x86_64__)
@@ -136,6 +129,9 @@
             "xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7"
     );
   }
+#else
+  __attribute__((always_inline))
+  static inline void registers_clear(void) {}
 #endif
 
 #endif /* REGISTERS_H */
