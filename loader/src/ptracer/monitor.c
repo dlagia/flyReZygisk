@@ -363,7 +363,7 @@ static void rezygiskd_listener_callback(void) {
           env_info->modules_len = 0;
         }
 
-        if (info->modules_count > SIZE_MAX / sizeof(char *)) {
+        if (info->modules_count > 4096u) {
           LOGE("Invalid %s modules_count: %u", daemon_name, info->modules_count);
           free((void *)env_info->root_impl);
           env_info->root_impl = NULL;

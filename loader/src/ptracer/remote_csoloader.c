@@ -440,11 +440,9 @@ static bool find_dynsym_value(int fd, const struct elf_dyn_info *info, const cha
 #ifdef __LP64__
   #define ELF_R_TYPE ELF64_R_TYPE
   #define ELF_R_SYM ELF64_R_SYM
-  #define ELF_ST_BIND ELF64_ST_BIND
 #else
   #define ELF_R_TYPE ELF32_R_TYPE
   #define ELF_R_SYM ELF32_R_SYM
-  #define ELF_ST_BIND ELF32_ST_BIND
 #endif
 
 /* INFO: Resolve a symbol address - either local or from DT_NEEDED libraries. */
@@ -788,7 +786,11 @@ bool remote_csoloader_load_and_resolve_entry(int pid, struct user_regs_struct *r
     goto fail;
   }
 
-  uintptr_t min_addr = sizeof(void *) == 8 ? 0x100000000ULL : (uintptr_t)0;
+  #ifdef __LP64__
+    uintptr_t min_addr = (uintptr_t)0x100000000ULL;
+  #else
+    uintptr_t min_addr = 0;
+  #endif
   args[0] = (long)min_addr;
   args[1] = (long)map_size;
   args[2] = PROT_NONE;
