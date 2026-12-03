@@ -323,7 +323,7 @@ void zygiskd_start(char *restrict argv[]) {
       info_len += strlen(context.modules[i].name) + 1;
     }
 
-    struct rzd_msg_header *message = malloc(sizeof(struct rzd_msg_header) + info_len);
+    struct rzd_msg_header *message = calloc(1, sizeof(struct rzd_msg_header) + info_len);
     if (message == NULL) {
       LOGE("Failed allocating info message: %s", strerror(errno));
 
@@ -369,7 +369,7 @@ void zygiskd_start(char *restrict argv[]) {
 
   bool first_process = true;
   while (1) {
-    int client_fd = accept(socket_fd, NULL, NULL);
+    int client_fd = accept4(socket_fd, NULL, NULL, SOCK_CLOEXEC);
     if (client_fd == -1) {
       if (errno == EINTR) continue;
 

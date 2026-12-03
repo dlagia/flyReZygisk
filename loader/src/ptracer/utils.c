@@ -828,22 +828,33 @@ bool ptrace_poke_uintptr(pid_t pid, uintptr_t addr, uintptr_t value) {
     return true;
   }
 
-  /* Handle unaligned fallback if address is not word-aligned */
-  uintptr_t shift = (addr & word_mask) * 8;
-  errno = 0;
-  unsigned long data = (unsigned long)ptrace(PTRACE_PEEKDATA, pid, (void *)aligned, 0);
-  if (errno != 0) {
-    PLOGE("ptrace peekdata at 0x%" PRIxPTR, addr);
+  /* Handle unaligned two-word RMW if address is not word-aligned */
+  size_t byte_off = (size_t)(addr & word_mask);
+  size_t shift = byte_off * 8;
+  size_t inv_shift = (word_size - byte_off) * 8;
 
+  errno = 0;
+  unsigned long lo = (unsigned long)ptrace(PTRACE_PEEKDATA, pid, (void *)aligned, 0);
+  if (errno != 0) {
+    PLOGE("ptrace peekdata lo at 0x%" PRIxPTR, addr);
     return false;
   }
 
-  unsigned long mask = ~(((unsigned long)~0ULL >> ((sizeof(unsigned long) - sizeof(uintptr_t)) * 8)) << shift);
-  unsigned long patched = (data & mask) | ((unsigned long)value << shift);
+  errno = 0;
+  unsigned long hi = (unsigned long)ptrace(PTRACE_PEEKDATA, pid, (void *)(aligned + word_size), 0);
+  if (errno != 0) {
+    PLOGE("ptrace peekdata hi at 0x%" PRIxPTR, addr);
+    return false;
+  }
 
-  if (ptrace(PTRACE_POKEDATA, pid, (void *)aligned, (void *)patched) == -1) {
-    PLOGE("ptrace pokedata at 0x%" PRIxPTR, addr);
+  unsigned long lo_mask = (~0UL) << shift;
+  unsigned long hi_mask = (~0UL) >> inv_shift;
+  unsigned long new_lo = (lo & ~lo_mask) | ((unsigned long)value << shift);
+  unsigned long new_hi = (hi & ~hi_mask) | ((unsigned long)value >> inv_shift);
 
+  if (ptrace(PTRACE_POKEDATA, pid, (void *)aligned, (void *)new_lo) == -1 ||
+      ptrace(PTRACE_POKEDATA, pid, (void *)(aligned + word_size), (void *)new_hi) == -1) {
+    PLOGE("ptrace pokedata unaligned at 0x%" PRIxPTR, addr);
     return false;
   }
 
@@ -880,7 +891,8 @@ bool wait_for_ptrace_syscall_stop(int pid, int *status) {
     int stop_event = (*status >> 16) & 0xff;
     bool is_syscall_stop = stop_event == 0 && (stop_sig == SIGTRAP || stop_sig == (SIGTRAP | 0x80));
 
-    if ((stop_sig == SIGSTOP || stop_sig == SIGTRAP) && stop_event == PTRACE_EVENT_STOP) {
+    if (((stop_sig == SIGSTOP || stop_sig == SIGTRAP) && stop_event == PTRACE_EVENT_STOP) ||
+        (stop_sig == SIGCONT && stop_event == 0)) {
       if (step_retries++ >= 4) {
         char status_str[64];
         parse_status(*status, status_str, sizeof(status_str));

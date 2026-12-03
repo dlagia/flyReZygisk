@@ -11,6 +11,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -194,6 +195,22 @@ struct rzd_info_payload {
   char data[0];
 } __attribute__((packed));
 
+static void request_stop_init(const char *reason) {
+  if (tracing_state != TRACING) return;
+
+  tracing_state = STOPPING;
+  monitor_stop_reason = reason;
+  if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
+    if (errno == ESRCH) {
+      tracing_state = STOPPED;
+    } else {
+      PLOGE("PTRACE_INTERRUPT init");
+      tracing_state = TRACING;
+      monitor_stop_reason = NULL;
+    }
+  }
+}
+
 static void rezygiskd_listener_callback(void) {
   while (1) {
     ssize_t dlen = recv(monitor_sock_fd, NULL, 0, MSG_PEEK | MSG_TRUNC);
@@ -271,12 +288,7 @@ static void rezygiskd_listener_callback(void) {
         if (tracing_state == TRACING) {
           LOGI("Stop tracing requested");
 
-          tracing_state = STOPPING;
-          monitor_stop_reason = "user requested";
-
-          if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
-            PLOGE("PTRACE_INTERRUPT init");
-          }
+          request_stop_init("user requested");
           update_status(NULL);
         }
 
@@ -317,11 +329,7 @@ static void rezygiskd_listener_callback(void) {
             (!expect_zygote32 || status32.zygote_injected)) {
           LOGI("All expected zygotes injected, auto-detaching init");
 
-          tracing_state = STOPPING;
-          monitor_stop_reason = "auto-detached after injection";
-          if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
-            PLOGE("PTRACE_INTERRUPT init for auto-detach");
-          }
+          request_stop_init("auto-detached after injection");
         }
 
         update_status(NULL);
@@ -526,23 +534,25 @@ static bool ensure_daemon_created(bool is_64bit) {
   return true;
 }
 
-#define CHECK_DAEMON_EXIT(abi)                                    \
-  if (status##abi.supported && pid == status##abi.daemon_pid) {   \
-    char status_str[64];                                          \
-    parse_status(sigchld_status, status_str, sizeof(status_str)); \
-                                                                  \
-    LOGW("daemon" #abi " pid %d exited: %s", pid, status_str);    \
-    status##abi.daemon_running = false;                           \
-                                                                  \
-    if (!status##abi.daemon_error_info) {                         \
-      status##abi.daemon_error_info = strdup(status_str);         \
-      if (!status##abi.daemon_error_info) {                       \
-        LOGE("malloc daemon" #abi " error info failed");          \
-      }                                                           \
-    }                                                             \
-                                                                  \
-    update_status(NULL);                                          \
-    continue;                                                     \
+#define CHECK_DAEMON_EXIT(abi)                                                                    \
+  if (status##abi.supported && status##abi.daemon_running &&                                      \
+      pid == status##abi.daemon_pid && !WIFSTOPPED(sigchld_status)) {                             \
+    char status_str[64];                                                                          \
+    parse_status(sigchld_status, status_str, sizeof(status_str));                                 \
+                                                                                                  \
+    LOGW("daemon" #abi " pid %d exited: %s", pid, status_str);                                    \
+    status##abi.daemon_running = false;                                                           \
+    status##abi.daemon_pid = -2;                                                                  \
+                                                                                                  \
+    if (!status##abi.daemon_error_info) {                                                         \
+      status##abi.daemon_error_info = strdup(status_str);                                         \
+      if (!status##abi.daemon_error_info) {                                                       \
+        LOGE("malloc daemon" #abi " error info failed");                                          \
+      }                                                                                           \
+    }                                                                                             \
+                                                                                                  \
+    update_status(NULL);                                                                          \
+    continue;                                                                                     \
   }
 
 #define APP_PROCESS "/system/bin/app_process"
@@ -558,9 +568,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject##abi()) {                                  \
       LOGW("Zygote" #abi " restart too many times, stop injecting");  \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "Zygote crashed";                         \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      request_stop_init("Zygote crashed");                            \
       update_status(NULL);                                            \
                                                                       \
       break;                                                          \
@@ -569,9 +577,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(is_64)) {                              \
       LOGW("ReZygiskd " #abi "-bit not running, stop injecting");     \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "ReZygiskd not running";                  \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      request_stop_init("ReZygiskd not running");                     \
       update_status(NULL);                                            \
                                                                       \
       break;                                                          \
@@ -587,9 +593,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject32()) {                                  \
       LOGW("Tango restart too many times, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "Zygote crashed";                      \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      request_stop_init("Zygote crashed");                         \
       update_status(NULL);                                         \
                                                                    \
       break;                                                       \
@@ -598,9 +602,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(false)) {                           \
       LOGW("ReZygiskd 32-bit not running, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "ReZygiskd not running";               \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      request_stop_init("ReZygiskd not running");                  \
       update_status(NULL);                                         \
                                                                    \
       break;                                                       \
@@ -750,6 +752,8 @@ static void sigchld_listener_callback(void) {
       }
 
       if (state == 0) {
+        if (!WIFSTOPPED(sigchld_status)) continue;
+
         LOGV("New process %d attached", pid);
 
         bool stored = false;
@@ -817,9 +821,16 @@ static void sigchld_listener_callback(void) {
               kill(pid, SIGSTOP);
               ptrace(PTRACE_CONT, pid, 0, 0);
 
-              if (TEMP_FAILURE_RETRY(waitpid(pid, &sigchld_status, __WALL)) == -1) {
-                PLOGE("waitpid before tracer handoff");
-                break;
+              while (1) {
+                if (TEMP_FAILURE_RETRY(waitpid(pid, &sigchld_status, __WALL)) == -1) {
+                  PLOGE("waitpid before tracer handoff");
+                  sigchld_status = 0;
+                  break;
+                }
+                if (!WIFSTOPPED(sigchld_status) || STOPPED_WITH(SIGSTOP, 0)) break;
+
+                int fwd = (WPTEVENT(sigchld_status) == 0) ? WSTOPSIG(sigchld_status) : 0;
+                ptrace(PTRACE_CONT, pid, 0, fwd);
               }
 
               if (STOPPED_WITH(SIGSTOP, 0)) {
@@ -954,6 +965,22 @@ static void write_json_escaped(FILE *fp, const char *s) {
     }                                                                                       \
   }
 
+static bool commit_tmp_file(FILE *fp, const char *tmp_path, const char *dst_path) {
+  bool err = (ferror(fp) != 0);
+  if (fclose(fp) != 0) err = true;
+  if (err) {
+    unlink(tmp_path);
+    return false;
+  }
+  chmod(tmp_path, 0644);
+  if (rename(tmp_path, dst_path) == -1) {
+    PLOGE("rename %s", dst_path);
+    unlink(tmp_path);
+    return false;
+  }
+  return true;
+}
+
 static bool update_status(const char *message) {
   FILE *prop = fopen(MODULE_PROP_TMP, "w");
   if (prop == NULL) {
@@ -964,14 +991,7 @@ static bool update_status(const char *message) {
 
   if (message) {
     fprintf(prop, "%s[%s] %s", pre_section, message, post_section);
-    fclose(prop);
-    if (rename(MODULE_PROP_TMP, MODULE_PROP_PATH) == -1) {
-      PLOGE("rename module.prop");
-      unlink(MODULE_PROP_TMP);
-      return false;
-    }
-
-    return true;
+    return commit_tmp_file(prop, MODULE_PROP_TMP, MODULE_PROP_PATH);
   }
 
   char status_text[512];
@@ -999,10 +1019,7 @@ static bool update_status(const char *message) {
   WRITE_STATUS_ABI(32)
 
   fprintf(prop, "%s[%s] %s", pre_section, status_text, post_section);
-  fclose(prop);
-  if (rename(MODULE_PROP_TMP, MODULE_PROP_PATH) == -1) {
-    PLOGE("rename module.prop");
-    unlink(MODULE_PROP_TMP);
+  if (!commit_tmp_file(prop, MODULE_PROP_TMP, MODULE_PROP_PATH)) {
     return false;
   }
 
@@ -1090,12 +1107,7 @@ static bool update_status(const char *message) {
     }
 
     fprintf(json, "}\n");
-    fclose(json);
-
-    if (rename(STATE_JSON_TMP, STATE_JSON_PATH) == -1) {
-      PLOGE("rename state.json");
-      unlink(STATE_JSON_TMP);
-    }
+    commit_tmp_file(json, STATE_JSON_TMP, STATE_JSON_PATH);
   } else {
     if (remove(STATE_JSON_PATH) == -1 && errno != ENOENT) {
       PLOGE("failed to remove state.json");
@@ -1139,12 +1151,13 @@ static bool prepare_environment(void) {
 
   bool has_64 = (access("./bin/zygiskd64", X_OK) == 0);
   bool has_32 = (access("./bin/zygiskd32", X_OK) == 0);
+  bool has_tango = has_32 && (access("/system_ext/bin/tango_translator", X_OK) == 0);
   char zygote_prop[PROP_VALUE_MAX] = { 0 };
   __system_property_get("ro.zygote", zygote_prop);
 
   if (zygote_prop[0] != '\0') {
     expect_zygote64 = has_64 && (strstr(zygote_prop, "64") != NULL);
-    expect_zygote32 = has_32 && (strstr(zygote_prop, "32") != NULL);
+    expect_zygote32 = has_32 && (strstr(zygote_prop, "32") != NULL || has_tango);
   } else {
     expect_zygote64 = has_64;
     expect_zygote32 = has_32;

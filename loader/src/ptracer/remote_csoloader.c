@@ -236,6 +236,7 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
 
   ElfW(Addr) symtab_vaddr = 0;
   ElfW(Addr) strtab_vaddr = 0;
+  ElfW(Addr) hash_vaddr = 0;
   ElfW(Addr) gnu_hash_vaddr = 0;
   ElfW(Addr) rel_vaddr = 0;
   ElfW(Addr) rela_vaddr = 0;
@@ -276,6 +277,7 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
       case DT_JMPREL:    jmprel_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr; break;
       case DT_PLTRELSZ:  jmprel_sz = (size_t)dyn[i].d_un.d_val; break;
       case DT_PLTREL:    out->pltrel_type = (int)dyn[i].d_un.d_val; break;
+      case DT_HASH:      hash_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr; break;
       case DT_GNU_HASH:  gnu_hash_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr; break;
       case DT_NEEDED: {
         if (needed_str_offsets && needed_i < needed_count)
@@ -402,6 +404,14 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
         } else {
           out->nsyms = symoffset;
         }
+      }
+    }
+  } else if (hash_vaddr) {
+    off_t hash_off = 0;
+    if (vaddr_to_offset(phdr, eh->e_phnum, hash_vaddr, &hash_off)) {
+      uint32_t hdr[2] = { 0 };
+      if (read_exact_at(fd, hdr, sizeof(hdr), hash_off)) {
+        out->nsyms = hdr[1];
       }
     }
   }

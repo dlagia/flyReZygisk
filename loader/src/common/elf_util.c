@@ -296,11 +296,13 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
 
             if (nbucket > 0 && nbucket <= max_words - 2 && nchain <= max_words - 2 - nbucket) {
               img->nbucket_ = (ElfW(Word))nbucket;
+              img->nchain_ = (ElfW(Word))nchain;
               img->bucket_ = d_un + 2;
               img->chain_ = img->bucket_ + img->nbucket_;
             } else {
               LOGW("Invalid SHT_HASH size or nbucket count in section %s", sname);
               img->nbucket_ = 0;
+              img->nchain_ = 0;
               img->bucket_ = NULL;
               img->chain_ = NULL;
             }
@@ -341,8 +343,11 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
                 LOGW("Calculated GNU hash chain seems out of bounds for section %s", sname);
 
                 img->gnu_nbucket_ = 0;
+                img->gnu_chain_count_ = 0;
                 img->gnu_bucket_ = NULL;
                 img->gnu_chain_ = NULL;
+              } else {
+                img->gnu_chain_count_ = ((section_h->sh_offset + section_h->sh_size) - chain_start_offset) / sizeof(uint32_t);
               }
             } else {
               LOGW("Invalid SHT_GNU_HASH size or parameters in section %s", sname);
@@ -369,12 +374,14 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     if (dynsym_shdr->sh_link < img->header->e_shnum) {
       ElfW(Shdr) *linked_strtab = shdr_base + dynsym_shdr->sh_link;
 
-      if (linked_strtab->sh_type == SHT_STRTAB) {
+      if (linked_strtab->sh_type == SHT_STRTAB &&
+          linked_strtab->sh_offset <= img->size &&
+          linked_strtab->sh_size <= img->size - linked_strtab->sh_offset) {
         img->strtab = linked_strtab;
         img->symstr_offset = linked_strtab->sh_offset;
         img->strtab_start = (void *)offsetOf_char(img->header, img->symstr_offset);
       } else {
-        LOGW("Section %u linked by .dynsym is not SHT_STRTAB (type %u)", dynsym_shdr->sh_link, linked_strtab->sh_type);
+        LOGW("Section %u linked by .dynsym is invalid SHT_STRTAB (type %u)", dynsym_shdr->sh_link, linked_strtab->sh_type);
       }
     } else {
       LOGE(".dynsym sh_link (%u) is out of bounds (%u)", dynsym_shdr->sh_link, img->header->e_shnum);
@@ -387,11 +394,12 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     if (symtab_shdr->sh_link < img->header->e_shnum) {
       ElfW(Shdr) *linked_strtab = shdr_base + symtab_shdr->sh_link;
 
-      if (linked_strtab->sh_type == SHT_STRTAB) {
-        /* INFO: For linear lookup */
+      if (linked_strtab->sh_type == SHT_STRTAB &&
+          linked_strtab->sh_offset <= img->size &&
+          linked_strtab->sh_size <= img->size - linked_strtab->sh_offset) {
         img->symstr_offset_for_symtab = linked_strtab->sh_offset;
       } else {
-        LOGW("Section %u linked by .symtab is not SHT_STRTAB (type %u)", symtab_shdr->sh_link, linked_strtab->sh_type);
+        LOGW("Section %u linked by .symtab is invalid SHT_STRTAB (type %u)", symtab_shdr->sh_link, linked_strtab->sh_type);
 
         img->symstr_offset_for_symtab = 0;
       }
@@ -407,7 +415,10 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
   }
 
   bool bias_calculated = false;
-  if (img->header->e_phoff > 0 && img->header->e_phnum > 0) {
+  if (img->header->e_phoff > 0 && img->header->e_phnum > 0 &&
+      img->header->e_phentsize >= sizeof(ElfW(Phdr)) &&
+      img->header->e_phoff < img->size &&
+      (size_t)img->header->e_phnum <= (img->size - (size_t)img->header->e_phoff) / img->header->e_phentsize) {
     ElfW(Phdr) *phdr = (ElfW(Phdr) *)((uintptr_t)img->header + img->header->e_phoff);
 
     for (int i = 0; i < img->header->e_phnum; ++i) {
@@ -528,7 +539,7 @@ ElfW(Addr) GnuLookup(ElfImg *restrict img, const char *name, uint32_t hash, unsi
   }
 
   ElfW(Word) dynsym_count = (ElfW(Word))(img->dynsym->sh_size / img->dynsym->sh_entsize);
-  if (sym_index >= dynsym_count) {
+  if (sym_index >= dynsym_count || (size_t)(sym_index - img->gnu_symndx_) >= img->gnu_chain_count_) {
     LOGE("Symbol index %u out of bounds", sym_index);
 
     return 0;
@@ -554,7 +565,7 @@ ElfW(Addr) GnuLookup(ElfImg *restrict img, const char *name, uint32_t hash, unsi
   while ((chain_val & 1) == 0) {
     sym_index++;
 
-    if (sym_index >= dynsym_count) {
+    if (sym_index >= dynsym_count || (size_t)(sym_index - img->gnu_symndx_) >= img->gnu_chain_count_) {
       LOGE("Symbol index %u out of bounds during chain walk", sym_index);
 
       return 0;
@@ -581,15 +592,16 @@ ElfW(Addr) GnuLookup(ElfImg *restrict img, const char *name, uint32_t hash, unsi
 }
 
 ElfW(Addr) ElfLookup(ElfImg *restrict img, const char *restrict name, uint32_t hash, unsigned char *sym_type) {
-  if (img->nbucket_ == 0 || !img->bucket_ || !img->chain_ || !img->dynsym || img->dynsym->sh_entsize == 0 ||
+  if (img->nbucket_ == 0 || img->nchain_ == 0 || !img->bucket_ || !img->chain_ || !img->dynsym || img->dynsym->sh_entsize == 0 ||
       !img->dynsym_start || !img->strtab || !img->strtab_start)
     return 0;
 
   size_t dynsym_count = img->dynsym->sh_size / img->dynsym->sh_entsize;
+  size_t max_index = dynsym_count < img->nchain_ ? dynsym_count : img->nchain_;
   char *strings = (char *)img->strtab_start;
 
   size_t steps = 0;
-  for (size_t n = img->bucket_[hash % img->nbucket_]; n != STN_UNDEF && n < dynsym_count && steps < dynsym_count; n = img->chain_[n], steps++) {
+  for (size_t n = img->bucket_[hash % img->nbucket_]; n != STN_UNDEF && n < max_index && steps < max_index; n = img->chain_[n], steps++) {
     ElfW(Sym) *sym = img->dynsym_start + n;
 
     if (sym->st_name >= img->strtab->sh_size) break;

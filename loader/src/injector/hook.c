@@ -72,7 +72,10 @@ struct zygisk_context {
     struct server_specialize_args_v1 *server;
   } args;
 
+#ifndef NDEBUG
+  jstring process_jstr;
   const char *process;
+#endif
 
   int pid;
   bool forked;
@@ -322,41 +325,27 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
   /* INFO: Only perform unloading on the main thread */
   if (gettid() != getpid()) return res;
 
-  if (should_unmap_zygisk) {
-    unhook_functions();
+  enable_unloader = false;
 
-    csoloader_deinit();
+  unhook_functions();
+  csoloader_deinit();
 
-    if (!should_unmap_zygisk) {
-      LOGW("Failed to unmap libzygisk.so, skipping munmap");
+  free(zygisk_modules);
+  zygisk_modules = NULL;
+  zygisk_module_length = 0;
 
-      enable_unloader = false;
+  plti_deinit(&plti_ctx);
 
-      free(zygisk_modules);
-      zygisk_modules = NULL;
-      zygisk_module_length = 0;
-
-      plti_deinit(&plti_ctx);
-
-      return res;
-    }
-
-    /* INFO: Modules might use libzygisk.so after postAppSpecialize. We can only
-               free it when we are really before our unmap. */
-    free(zygisk_modules);
-    zygisk_modules = NULL;
-    zygisk_module_length = 0;
-
-    plti_deinit(&plti_ctx);
-
-    LOGD("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
-
-    registers_clear();
-
-    [[clang::musttail]] return munmap(start_addr, block_size);
+  if (!should_unmap_zygisk) {
+    LOGW("Skipping munmap of libzygisk.so");
+    return res;
   }
 
-  return res;
+  LOGD("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
+
+  registers_clear();
+
+  [[clang::musttail]] return munmap(start_addr, block_size);
 }
 
 static bool can_hook_jni = false;
@@ -1332,25 +1321,33 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
   rz_run_modules_post(ctx);
 
-  if (ctx->process && ctx->args.app->nice_name && *ctx->args.app->nice_name) {
-    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+#ifndef NDEBUG
+  if (ctx->process && ctx->process_jstr) {
+    (*ctx->env)->ReleaseStringUTFChars(ctx->env, ctx->process_jstr, ctx->process);
     ctx->process = NULL;
+    ctx->process_jstr = NULL;
   }
+#endif
   g_ctx = NULL;
 }
 
 static void rz_nativeSpecializeAppProcess_pre(struct zygisk_context *ctx) {
+#ifndef NDEBUG
   if (ctx->args.app->nice_name && *ctx->args.app->nice_name) {
-    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+    ctx->process_jstr = *ctx->args.app->nice_name;
+    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, ctx->process_jstr, NULL);
   }
   LOGV("pre specialize [%s]", ctx->process ? ctx->process : "<null>");
+#endif
 
   FLAG_SET(ctx, SKIP_FD_SANITIZATION);
   rz_app_specialize_pre(ctx);
 }
 
 static void rz_nativeSpecializeAppProcess_post(struct zygisk_context *ctx) {
+#ifndef NDEBUG
   LOGV("post specialize [%s]", ctx->process ? ctx->process : "<null>");
+#endif
   rz_app_specialize_post(ctx);
 }
 
@@ -1382,10 +1379,13 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
   rz_fork_pre(ctx);
   if (!is_zygote_child(ctx)) return;
 
+#ifndef NDEBUG
   if (ctx->args.app->nice_name && *ctx->args.app->nice_name) {
-    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+    ctx->process_jstr = *ctx->args.app->nice_name;
+    ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, ctx->process_jstr, NULL);
   }
   LOGV("pre forkAndSpecialize [%s]", ctx->process ? ctx->process : "<null>");
+#endif
 
   rz_app_specialize_pre(ctx);
   rz_sanitize_fds(ctx);
@@ -1393,7 +1393,9 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
 
 static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
+#ifndef NDEBUG
     LOGV("post forkAndSpecialize [%s]", ctx->process ? ctx->process : "<null>");
+#endif
     rz_app_specialize_post(ctx);
   }
 
@@ -1548,6 +1550,10 @@ static void hook_unloader(void) {
   }
 
   hooked_setstacksize = PLT_HOOK_REGISTER("libart.so", pthread_attr_setstacksize, false);
+  if (!hooked_setstacksize) {
+    atomic_flag_clear(&unloader_hooked);
+    return;
+  }
 
   if (hooked_property_get) {
     if (PLT_HOOK_UNREGISTER("libandroid_runtime.so", property_get, false)) {

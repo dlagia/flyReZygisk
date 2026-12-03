@@ -46,7 +46,12 @@ export async function onceViewAfterUpdate() {
   _updateDynamicElement()
 }
 
+let listenersBound = false
+
 export async function load() {
+  if (listenersBound) return
+  listenersBound = true
+
   const monitor_start = document.getElementById('monitor_start_button')
   const monitor_stop = document.getElementById('monitor_stop_button')
   const monitor_pause = document.getElementById('monitor_pause_button')

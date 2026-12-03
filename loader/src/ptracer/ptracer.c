@@ -121,16 +121,22 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     injector_ok = ((uintptr_t)regs.REG_IP == (uintptr_t)libc_return_addr);
   #endif
 
+  #if defined(__arm__)
+    backup.REG_IP = (long)(libc_init_target & ~(uintptr_t)1);
+    if ((libc_init_target & 1) != 0) backup.uregs[16] |= (1lu << 5);
+    else backup.uregs[16] &= ~(1lu << 5);
+  #else
+    backup.REG_IP = (long)libc_init_target;
+  #endif
+
   if (!injector_ok) {
     LOGE("injector entry faulted at %p", (void *)regs.REG_IP);
 
-    backup.REG_IP = (long)libc_init_target;
     set_regs(pid, &backup);
 
     return false;
   }
 
-  backup.REG_IP = (long)libc_init_target;
   if (!set_regs(pid, &backup)) return false;
 
   LOGD("injection complete, instruction pointer reset to __libc_init (%p)", (void *)libc_init_target);
@@ -210,42 +216,30 @@ bool trace_zygote(int pid, bool tango_flag) {
     if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
       CONT_OR_DIE
       WAIT_OR_DIE
+    }
 
-      if (STOPPED_WITH(SIGCONT, 0)) {
-        LOGD("received SIGCONT");
+    if (STOPPED_WITH(SIGCONT, 0)) {
+      LOGD("received SIGCONT");
 
-        /* INFO: Due to kernel bugs, fixed in 5.16+, ptrace_message (msg of
-             PTRACE_GETEVENTMSG) may not represent the current state of
-             the process. Because we set some options, which alters the
-             ptrace_message, we need to call PTRACE_SYSCALL to reset the
-             ptrace_message to 0, the default/normal state.
-        */
-        if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
-          PLOGE("PTRACE_SYSCALL before detach");
-          ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
-          return false;
-        }
-
-        WAIT_OR_DIE
-
-        if (ptrace(PTRACE_DETACH, pid, 0, SIGCONT) == -1) {
-          PLOGE("PTRACE_DETACH");
-          return false;
-        }
-      } else {
-        char status_str[64];
-        parse_status(status, status_str, sizeof(status_str));
-        LOGE("Expected SIGCONT after resume, found: %s", status_str);
+      if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
+        PLOGE("PTRACE_SYSCALL before detach");
         ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+        return false;
+      }
+
+      WAIT_OR_DIE
+
+      if (ptrace(PTRACE_DETACH, pid, 0, SIGCONT) == -1) {
+        PLOGE("PTRACE_DETACH");
         return false;
       }
     } else {
       char status_str[64];
       parse_status(status, status_str, sizeof(status_str));
 
-      LOGE("Expected SIGTRAP (event: EVENT_STOP), found: %s", status_str);
+      LOGE("Expected SIGCONT/EVENT_STOP after resume, found: %s", status_str);
 
-      ptrace(PTRACE_DETACH, pid, 0, 0);
+      ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
 
       return false;
     }

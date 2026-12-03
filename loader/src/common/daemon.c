@@ -35,7 +35,7 @@ static int rezygiskd_connect(uint8_t retry) {
       return -1;
     }
 
-    int ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int ret = TEMP_FAILURE_RETRY(connect(fd, (struct sockaddr *)&addr, sizeof(addr)));
     if (ret == -1) {
       PLOGE("connect (attempt: %u/%u)", i + 1, attempts);
 
