@@ -10,7 +10,7 @@ set -e
 MODDIR=/data/adb/modules/rezygisk
 
 # INFO: If module directory no longer exists (cancelled install / manual removal), clean up and self-delete.
-if [ ! -d "$MODDIR" ]; then
+if [ ! -d "$MODDIR" ] && [ ! -d "/data/adb/modules_update/rezygisk" ]; then
   rm -rf /data/adb/rezygisk
   rm -f "$0"
   exit 0

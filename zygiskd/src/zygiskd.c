@@ -571,12 +571,17 @@ int zygiskd_start(char *restrict argv[]) {
         if (module->companion >= 0) {
           LOGI(" - Sending companion fd socket of module \"%s\"", module->name);
 
+          /* INFO: Clear daemon-side handshake timeout before handing the socket to the companion,
+                   because SO_RCVTIMEO/SO_SNDTIMEO apply to the underlying kernel socket object. */
+          set_socket_timeout(client_fd, 0);
+
           if (write_fd(module->companion, client_fd) == -1) {
             LOGE(" - Failed to send companion fd socket of module \"%s\"", module->name);
 
             close(module->companion);
             module->companion = -1;
 
+            set_socket_timeout(client_fd, 5);
             ret = write_uint8_t(client_fd, 0);
             ASSURE_SIZE_WRITE("RequestCompanionSocket", "response", ret, sizeof(uint8_t), break);
           }
@@ -634,15 +639,8 @@ int zygiskd_start(char *restrict argv[]) {
         ret = read_uint8_t(client_fd, &mns_state);
         ASSURE_SIZE_READ("UpdateMountNamespace", "mns_state", ret, sizeof(mns_state), break);
 
-        uint32_t our_pid = (uint32_t)getpid();
-        ret = write_uint32_t(client_fd, our_pid);
-        ASSURE_SIZE_WRITE("UpdateMountNamespace", "our_pid", ret, sizeof(our_pid), break);
-
         if ((enum MountNamespaceState)mns_state != Clean && (enum MountNamespaceState)mns_state != Mounted) {
           LOGE("Invalid mount namespace state %u from pid %d", (unsigned)mns_state, pid);
-
-          ret = write_uint32_t(client_fd, (uint32_t)0);
-          ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(uint32_t), break);
 
           break;
         }
@@ -651,14 +649,12 @@ int zygiskd_start(char *restrict argv[]) {
         if (ns_fd == -1) {
           LOGE("Failed to save mount namespace fd for pid %d: %s", pid, strerror(errno));
 
-          ret = write_uint32_t(client_fd, (uint32_t)0);
-          ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
-
           break;
         }
 
-        ret = write_uint32_t(client_fd, (uint32_t)ns_fd);
-        ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
+        if (write_fd(client_fd, ns_fd) == -1) {
+          LOGE("Failed sending mount namespace fd for pid %d: %s", pid, strerror(errno));
+        }
 
         break;
       }

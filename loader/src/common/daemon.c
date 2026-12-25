@@ -326,36 +326,19 @@ void rezygiskd_zygote_restart(void) {
   close(fd);
 }
 
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size) {
+int rezygiskd_update_mns(enum mount_namespace_state nms_state) {
   int fd = rezygiskd_connect(1);
-  if (fd == -1) return false;
+  if (fd == -1) return -1;
 
-  safe_write(write_uint8_t(fd, (uint8_t)UpdateMountNamespace), sizeof(uint8_t), "UpdateMountNamespace action", return false);
-  safe_write(write_uint32_t(fd, (uint32_t)getpid()), sizeof(uint32_t), "pid", return false);
-  safe_write(write_uint8_t(fd, (uint8_t)nms_state), sizeof(uint8_t), "mount namespace state", return false);
+  safe_write(write_uint8_t(fd, (uint8_t)UpdateMountNamespace), sizeof(uint8_t), "UpdateMountNamespace action", return -1);
+  safe_write(write_uint32_t(fd, (uint32_t)getpid()), sizeof(uint32_t), "pid", return -1);
+  safe_write(write_uint8_t(fd, (uint8_t)nms_state), sizeof(uint8_t), "mount namespace state", return -1);
 
-  uint32_t target_pid = 0;
-  safe_read(read_uint32_t(fd, &target_pid), sizeof(target_pid), "target pid", return false);
-
-  uint32_t target_fd = 0;
-  safe_read(read_uint32_t(fd, &target_fd), sizeof(target_fd), "target fd", return false);
+  int ns_fd = read_fd(fd);
 
   close(fd);
 
-  if (target_fd == 0) {
-    LOGE("Failed to get target fd");
-
-    return false;
-  }
-
-  int n = snprintf(buf, buf_size, "/proc/%u/fd/%u", target_pid, target_fd);
-  if (n < 0 || (size_t)n >= buf_size) {
-    LOGE("Mount namespace path buffer too small");
-
-    return false;
-  }
-
-  return true;
+  return ns_fd;
 }
 
 bool rezygiskd_remove_module(size_t index) {

@@ -18,6 +18,8 @@ bool register_custom_library_for_backtrace(struct csoloader_elf *img);
 
 bool unregister_custom_library_for_backtrace(struct csoloader_elf *img);
 
+bool detach_custom_library_for_backtrace(struct csoloader_elf *img);
+
 void register_eh_frame_for_library(struct csoloader_elf *img);
 
 void unregister_eh_frame_for_library(struct csoloader_elf *img);

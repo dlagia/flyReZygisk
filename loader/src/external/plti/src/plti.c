@@ -92,12 +92,20 @@ bool plti_add_manual_lib(struct plti *ctx, const char *lib_path, uintptr_t base_
   return true;
 }
 
+static bool path_matches_lib(const char *path, const char *lib_name) {
+  if (!path || !lib_name || !lib_name[0]) return false;
+  if (strchr(lib_name, '/')) return strcmp(path, lib_name) == 0;
+
+  const char *slash = strrchr(path, '/');
+  const char *base = slash ? slash + 1 : path;
+  return strcmp(base, lib_name) == 0;
+}
+
 static int elfutil_phdr_callback(struct dl_phdr_info *info, size_t size, void *data) {
   (void) size;
 
   struct plti_phdr_cb_info *cb_info = (struct plti_phdr_cb_info *)data;
-  /* TODO: Not use strstr, only check the basename (tho not use that function, as it is unavailable starting from SDK 24) */
-  if (!info->dlpi_name || !strstr(info->dlpi_name, cb_info->lib_name)) return 0;
+  if (!info->dlpi_name || !path_matches_lib(info->dlpi_name, cb_info->lib_name)) return 0;
 
   /* INFO: When the p_vaddr is different from 0, the ELF header is located
              at dlpi_addr + p_vaddr of the first PT_LOAD segment with p_offset == 0.
@@ -211,17 +219,21 @@ static bool plti_internal_set_got_entry(struct elf_info *info, uintptr_t got_add
     return true;
   }
 
+  /* INFO: Never mremap libc.so's own RELRO while invoking libc functions below;
+             use direct page-scoped mprotect for libc.so. */
+  if (path_matches_lib(info->path, "libc.so")) goto apply_hook;
+
   /* INFO: For read-only segments, trying to modify directly will lead to increase in the
              library's VMA (r--p specifically) Private Dirty due to CoW being triggered. To
              avoid that, we will replace the whole VMA with an anonymous mapping,
              and stash the original VMA for later restoration.
+             If no single file-backed RELRO VMA matches (e.g. BSS-tail RELRO or RO segment),
+             fall back to direct page-scoped mprotect.
   */
   uintptr_t vma_start = 0;
   size_t vma_len = 0;
   if (!elfutil_get_vma_boundaries(elf, got_addr, &vma_start, &vma_len)) {
-    LOGE("Failed to find VMA boundaries for GOT entry at 0x%" PRIxPTR, got_addr);
-
-    return false;
+    goto apply_hook;
   }
 
   struct stashed_vma *stash = NULL;
@@ -232,12 +244,6 @@ static bool plti_internal_set_got_entry(struct elf_info *info, uintptr_t got_add
 
     break;
   }
-
-  /* INFO: Never mremap libc.so's own RELRO while invoking libc functions below;
-             use direct page-scoped mprotect for libc.so. */
-  bool skip_stash = (info->path &&
-                     (strcmp(info->path, "libc.so") == 0 || strstr(info->path, "/libc.so") != NULL));
-  if (skip_stash) goto apply_hook;
 
   if (!stash) {
     /* INFO: Don't call LOGE -- or else it will try to access GOT while it's being modified */
@@ -313,7 +319,7 @@ static bool plti_internal_set_got_entry(struct elf_info *info, uintptr_t got_add
 static bool plti_internal_add_hook(struct plti *ctx, const char *lib_name, const char *name, bool by_prefix, void *new_callback, void **backup) {
   struct elf_info *target_info = NULL;
   for (size_t i = 0; i < ctx->elf_image_count; i++) {
-    if (!strstr(ctx->elf_infos[i].path, lib_name)) continue;
+    if (!path_matches_lib(ctx->elf_infos[i].path, lib_name)) continue;
 
     target_info = &ctx->elf_infos[i];
 
@@ -474,7 +480,7 @@ bool plti_add_hook_by_prefix(struct plti *ctx, const char *lib_name, const char 
 static bool plti_internal_remove_hook(struct plti *ctx, const char *lib_name, const char *name, void *original_callback) {
   struct elf_info *target_info = NULL;
   for (size_t i = 0; i < ctx->elf_image_count; i++) {
-    if (!strstr(ctx->elf_infos[i].path, lib_name)) continue;
+    if (!path_matches_lib(ctx->elf_infos[i].path, lib_name)) continue;
 
     target_info = &ctx->elf_infos[i];
 

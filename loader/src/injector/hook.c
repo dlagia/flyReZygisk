@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -186,49 +187,48 @@ static bool plt_hook_list_add(const char *lib_path, const char *symbol, void *ne
 }
 
 static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
-  char ns_path[PATH_MAX];
-  bool ok = false;
-  if (!rezygiskd_update_mns(mns_state, ns_path, sizeof(ns_path))) {
+  int updated_ns = rezygiskd_update_mns(mns_state);
+  if (updated_ns < 0) {
     PLOGE("Failed to update mount namespace");
 
-    goto out;
+    return false;
   }
 
   if (dry_run) {
-    ok = true;
-    goto out;
-  }
+    close(updated_ns);
 
-  int updated_ns = open(ns_path, O_RDONLY | O_CLOEXEC);
-  if (updated_ns == -1) {
-    PLOGE("Failed to open mount namespace [%s]", ns_path);
-
-    goto out;
+    return true;
   }
 
 #ifndef NDEBUG
-  char *mns_state_str = "unknown";
+  const char *mns_state_str = "unknown";
   if (mns_state == Clean) mns_state_str = "clean";
   if (mns_state == Mounted) mns_state_str = "mounted";
 
-  LOGD("set mount namespace to [%s] fd=[%d]: %s", ns_path, updated_ns, mns_state_str);
+  LOGD("set mount namespace fd=[%d]: %s", updated_ns, mns_state_str);
 #endif
 
   if (setns(updated_ns, CLONE_NEWNS) == -1) {
-    PLOGE("Failed to set mount namespace [%s]", ns_path);
+    PLOGE("Failed to set mount namespace");
 
     close(updated_ns);
 
-    goto out;
+    return false;
   }
 
   close(updated_ns);
-  ok = true;
 
-out:
-  memset(ns_path, 0, sizeof(ns_path));
-  __asm__ volatile("" : : "r"(ns_path) : "memory");
-  return ok;
+  /* INFO: Isolate each denylist app into its own mount namespace inode so it
+             does not share /proc/self/ns/mnt with zygiskd or other denylist apps. */
+  if (mns_state == Clean) {
+    if (unshare(CLONE_NEWNS) == -1) {
+      PLOGE("Failed to unshare clean mount namespace");
+    } else if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) == -1) {
+      PLOGE("Failed to mark unshared mount namespace MS_SLAVE");
+    }
+  }
+
+  return true;
 }
 
 /* INFO: Hook function declarations */
@@ -666,10 +666,43 @@ static bool stat_dl_path(const char *path, dev_t *dev, ino_t *ino) {
     return true;
   }
 
-  if (stat(path, &st) != 0) return false;
-  *dev = st.st_dev;
-  *ino = st.st_ino;
-  return true;
+  if (stat(path, &st) == 0) {
+    *dev = st.st_dev;
+    *ino = st.st_ino;
+    return true;
+  }
+
+  /* INFO: Android 8-9 dl_iterate_phdr may pass relative sonames without directory prefix. */
+  if (path[0] != '/') {
+    static const char *const lib_dirs[] = {
+#ifdef __LP64__
+      "/apex/com.android.runtime/lib64/bionic/",
+      "/apex/com.android.art/lib64/",
+      "/system/lib64/",
+      "/system_ext/lib64/",
+      "/product/lib64/",
+      "/vendor/lib64/",
+#else
+      "/apex/com.android.runtime/lib/bionic/",
+      "/apex/com.android.art/lib/",
+      "/system/lib/",
+      "/system_ext/lib/",
+      "/product/lib/",
+      "/vendor/lib/",
+#endif
+    };
+    char candidate[PATH_MAX];
+    for (size_t i = 0; i < sizeof(lib_dirs) / sizeof(lib_dirs[0]); i++) {
+      int n = snprintf(candidate, sizeof(candidate), "%s%s", lib_dirs[i], path);
+      if (n > 0 && (size_t)n < sizeof(candidate) && stat(candidate, &st) == 0) {
+        *dev = st.st_dev;
+        *ino = st.st_ino;
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 struct dl_collect_ctx {

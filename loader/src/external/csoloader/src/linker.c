@@ -452,6 +452,7 @@ bool linker_init(struct linker *linker, struct csoloader_elf *img) {
 }
 
 static void _linker_unregister_tls_segment(struct loaded_dep *dep);
+static void _linker_detach_tls_owner(struct csoloader_elf *img);
 
 static void _linker_run_dependency_destructors(struct loaded_dep *dep) {
   if (!dep->img || !dep->is_manual_load) return;
@@ -478,6 +479,7 @@ static void _linker_release_dependency(struct linker *linker, int index, bool un
                       (dep->img->tls_mod_id != 0 || dep->tls_indices.count > 0));
   if (dep_has_tls) {
     g_persistent_runtime_active = true;
+    _linker_detach_tls_owner(dep->img);
     memset(&dep->tls_indices, 0, sizeof(dep->tls_indices));
   } else {
     _linker_unregister_tls_segment(dep);
@@ -534,16 +536,14 @@ void linker_abandon(struct linker *linker) {
       struct loaded_dep *dep = &linker->dependencies[i];
       if (!dep->img || !dep->is_manual_load) continue;
 
-      unregister_eh_frame_for_library(dep->img);
-      unregister_custom_library_for_backtrace(dep->img);
+      detach_custom_library_for_backtrace(dep->img);
     }
   }
 
   _linker_release_dependencies(linker, false, false);
 
   if (linker->img && linker->is_linked) {
-    unregister_eh_frame_for_library(linker->img);
-    unregister_custom_library_for_backtrace(linker->img);
+    detach_custom_library_for_backtrace(linker->img);
   }
 
   _linker_unregister(linker);
@@ -553,6 +553,7 @@ void linker_abandon(struct linker *linker) {
     /* INFO: Keep TLS slot & tls_index descriptors alive because the abandoned library
                remains mapped and may invoke __tls_get_addr / dynamic_tls_resolver later. */
     g_persistent_runtime_active = true;
+    _linker_detach_tls_owner(linker->img);
     memset(&linker->tls_indices, 0, sizeof(linker->tls_indices));
   } else {
     _linker_unregister_tls_segment((struct loaded_dep *)linker);
@@ -1106,6 +1107,18 @@ static bool _linker_register_tls_segment(struct csoloader_elf *img) {
   return true;
 }
 
+static void _linker_detach_tls_owner(struct csoloader_elf *img) {
+  if (!img || img->tls_mod_id == 0) return;
+
+  pthread_mutex_lock(&g_tls_mutex);
+  size_t mod_id = img->tls_mod_id;
+  if (mod_id < MAX_TLS_MODULES && g_tls_modules[mod_id].owner == img) {
+    g_tls_modules[mod_id].owner = NULL;
+  }
+  img->tls_mod_id = 0;
+  pthread_mutex_unlock(&g_tls_mutex);
+}
+
 static void _linker_unregister_tls_segment(struct loaded_dep *dep) {
   if (!dep) return;
 
@@ -1239,8 +1252,9 @@ struct _linker_unified_r {
   ElfW(Addr) r_addend;
 };
 
-static ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) {
-  /* INFO: desc[0] = resolver (this function), desc[1] = our tls_index pointer */
+ElfW(Addr) __attribute__((visibility("hidden"), used, noinline))
+csoloader_dynamic_tls_resolver_impl(ElfW(Addr) *desc) {
+  /* INFO: desc[0] = resolver, desc[1] = our tls_index pointer */
   struct tls_index *ti = (struct tls_index *)desc[1];
 
   void *addr = __tls_get_addr(ti);
@@ -1250,7 +1264,7 @@ static ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) {
     return 0;
   }
 
-  /* INFO: Calculate offset from tpidr_el0 so that caller computes the final TLS address. */
+  /* INFO: Calculate offset from thread pointer so that caller computes the final TLS address. */
   ElfW(Addr) tpidr = _linker_get_tpidr();
   ElfW(Addr) result = (ElfW(Addr))addr - tpidr;
 
@@ -1259,15 +1273,277 @@ static ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) {
   return result;
 }
 
+#if defined(__aarch64__)
+extern ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+extern ElfW(Addr) tlsdesc_resolver_unresolved_weak(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+__asm__(
+  ".text\n"
+  ".balign 16\n"
+  ".hidden dynamic_tls_resolver\n"
+  ".type dynamic_tls_resolver, %function\n"
+  "dynamic_tls_resolver:\n"
+  "  stp x29, x30, [sp, #-16]!\n"
+  "  stp x1, x2, [sp, #-16]!\n"
+  "  stp x3, x4, [sp, #-16]!\n"
+  "  stp x5, x6, [sp, #-16]!\n"
+  "  stp x7, x8, [sp, #-16]!\n"
+  "  stp x9, x10, [sp, #-16]!\n"
+  "  stp x11, x12, [sp, #-16]!\n"
+  "  stp x13, x14, [sp, #-16]!\n"
+  "  stp x15, x16, [sp, #-16]!\n"
+  "  stp x17, x18, [sp, #-16]!\n"
+  "  mrs x1, nzcv\n"
+  "  str x1, [sp, #-16]!\n"
+  "  stp q0, q1, [sp, #-32]!\n"
+  "  stp q2, q3, [sp, #-32]!\n"
+  "  stp q4, q5, [sp, #-32]!\n"
+  "  stp q6, q7, [sp, #-32]!\n"
+  "  stp q8, q9, [sp, #-32]!\n"
+  "  stp q10, q11, [sp, #-32]!\n"
+  "  stp q12, q13, [sp, #-32]!\n"
+  "  stp q14, q15, [sp, #-32]!\n"
+  "  stp q16, q17, [sp, #-32]!\n"
+  "  stp q18, q19, [sp, #-32]!\n"
+  "  stp q20, q21, [sp, #-32]!\n"
+  "  stp q22, q23, [sp, #-32]!\n"
+  "  stp q24, q25, [sp, #-32]!\n"
+  "  stp q26, q27, [sp, #-32]!\n"
+  "  stp q28, q29, [sp, #-32]!\n"
+  "  stp q30, q31, [sp, #-32]!\n"
+  "  bl csoloader_dynamic_tls_resolver_impl\n"
+  "  ldp q30, q31, [sp], #32\n"
+  "  ldp q28, q29, [sp], #32\n"
+  "  ldp q26, q27, [sp], #32\n"
+  "  ldp q24, q25, [sp], #32\n"
+  "  ldp q22, q23, [sp], #32\n"
+  "  ldp q20, q21, [sp], #32\n"
+  "  ldp q18, q19, [sp], #32\n"
+  "  ldp q16, q17, [sp], #32\n"
+  "  ldp q14, q15, [sp], #32\n"
+  "  ldp q12, q13, [sp], #32\n"
+  "  ldp q10, q11, [sp], #32\n"
+  "  ldp q8, q9, [sp], #32\n"
+  "  ldp q6, q7, [sp], #32\n"
+  "  ldp q4, q5, [sp], #32\n"
+  "  ldp q2, q3, [sp], #32\n"
+  "  ldp q0, q1, [sp], #32\n"
+  "  ldr x1, [sp], #16\n"
+  "  msr nzcv, x1\n"
+  "  ldp x17, x18, [sp], #16\n"
+  "  ldp x15, x16, [sp], #16\n"
+  "  ldp x13, x14, [sp], #16\n"
+  "  ldp x11, x12, [sp], #16\n"
+  "  ldp x9, x10, [sp], #16\n"
+  "  ldp x7, x8, [sp], #16\n"
+  "  ldp x5, x6, [sp], #16\n"
+  "  ldp x3, x4, [sp], #16\n"
+  "  ldp x1, x2, [sp], #16\n"
+  "  ldp x29, x30, [sp], #16\n"
+  "  ret\n"
+  ".size dynamic_tls_resolver, .-dynamic_tls_resolver\n"
+  ".balign 16\n"
+  ".hidden tlsdesc_resolver_unresolved_weak\n"
+  ".type tlsdesc_resolver_unresolved_weak, %function\n"
+  "tlsdesc_resolver_unresolved_weak:\n"
+  "  str x1, [sp, #-16]!\n"
+  "  ldr x0, [x0, #8]\n"
+  "  mrs x1, tpidr_el0\n"
+  "  sub x0, x0, x1\n"
+  "  ldr x1, [sp], #16\n"
+  "  ret\n"
+  ".size tlsdesc_resolver_unresolved_weak, .-tlsdesc_resolver_unresolved_weak\n"
+);
+#elif defined(__arm__)
+extern ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+extern ElfW(Addr) tlsdesc_resolver_unresolved_weak(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+__asm__(
+  ".text\n"
+  ".syntax unified\n"
+  ".arm\n"
+  ".balign 4\n"
+  ".hidden dynamic_tls_resolver\n"
+  ".type dynamic_tls_resolver, %function\n"
+  "dynamic_tls_resolver:\n"
+  "  push {r1, r2, r3, r4, r5, r12, lr}\n"
+  "  mov r4, sp\n"
+  "  mrs r5, apsr\n"
+  "  bic sp, sp, #7\n"
+#ifdef __VFP_FP__
+  "  vpush {d0-d7}\n"
+#endif
+#ifdef __ARM_NEON
+  "  vpush {d16-d31}\n"
+#endif
+  "  bl csoloader_dynamic_tls_resolver_impl\n"
+#ifdef __ARM_NEON
+  "  vpop {d16-d31}\n"
+#endif
+#ifdef __VFP_FP__
+  "  vpop {d0-d7}\n"
+#endif
+  "  msr apsr_nzcvq, r5\n"
+  "  mov sp, r4\n"
+  "  pop {r1, r2, r3, r4, r5, r12, lr}\n"
+  "  bx lr\n"
+  ".size dynamic_tls_resolver, .-dynamic_tls_resolver\n"
+  ".balign 4\n"
+  ".hidden tlsdesc_resolver_unresolved_weak\n"
+  ".type tlsdesc_resolver_unresolved_weak, %function\n"
+  "tlsdesc_resolver_unresolved_weak:\n"
+  "  push {r1}\n"
+  "  ldr r0, [r0, #4]\n"
+  "  mrc p15, 0, r1, c13, c0, 3\n"
+  "  sub r0, r0, r1\n"
+  "  pop {r1}\n"
+  "  bx lr\n"
+  ".size tlsdesc_resolver_unresolved_weak, .-tlsdesc_resolver_unresolved_weak\n"
+);
+#elif defined(__x86_64__)
+extern ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+extern ElfW(Addr) tlsdesc_resolver_unresolved_weak(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+__asm__(
+  ".text\n"
+  ".balign 16\n"
+  ".hidden dynamic_tls_resolver\n"
+  ".type dynamic_tls_resolver, @function\n"
+  "dynamic_tls_resolver:\n"
+  "  pushfq\n"
+  "  pushq %rcx\n"
+  "  pushq %rdx\n"
+  "  pushq %rsi\n"
+  "  pushq %rdi\n"
+  "  pushq %r8\n"
+  "  pushq %r9\n"
+  "  pushq %r10\n"
+  "  pushq %r11\n"
+  "  subq $256, %rsp\n"
+  "  movdqa %xmm0, 0(%rsp)\n"
+  "  movdqa %xmm1, 16(%rsp)\n"
+  "  movdqa %xmm2, 32(%rsp)\n"
+  "  movdqa %xmm3, 48(%rsp)\n"
+  "  movdqa %xmm4, 64(%rsp)\n"
+  "  movdqa %xmm5, 80(%rsp)\n"
+  "  movdqa %xmm6, 96(%rsp)\n"
+  "  movdqa %xmm7, 112(%rsp)\n"
+  "  movdqa %xmm8, 128(%rsp)\n"
+  "  movdqa %xmm9, 144(%rsp)\n"
+  "  movdqa %xmm10, 160(%rsp)\n"
+  "  movdqa %xmm11, 176(%rsp)\n"
+  "  movdqa %xmm12, 192(%rsp)\n"
+  "  movdqa %xmm13, 208(%rsp)\n"
+  "  movdqa %xmm14, 224(%rsp)\n"
+  "  movdqa %xmm15, 240(%rsp)\n"
+  "  movq %rax, %rdi\n"
+  "  call csoloader_dynamic_tls_resolver_impl\n"
+  "  movdqa 0(%rsp), %xmm0\n"
+  "  movdqa 16(%rsp), %xmm1\n"
+  "  movdqa 32(%rsp), %xmm2\n"
+  "  movdqa 48(%rsp), %xmm3\n"
+  "  movdqa 64(%rsp), %xmm4\n"
+  "  movdqa 80(%rsp), %xmm5\n"
+  "  movdqa 96(%rsp), %xmm6\n"
+  "  movdqa 112(%rsp), %xmm7\n"
+  "  movdqa 128(%rsp), %xmm8\n"
+  "  movdqa 144(%rsp), %xmm9\n"
+  "  movdqa 160(%rsp), %xmm10\n"
+  "  movdqa 176(%rsp), %xmm11\n"
+  "  movdqa 192(%rsp), %xmm12\n"
+  "  movdqa 208(%rsp), %xmm13\n"
+  "  movdqa 224(%rsp), %xmm14\n"
+  "  movdqa 240(%rsp), %xmm15\n"
+  "  addq $256, %rsp\n"
+  "  popq %r11\n"
+  "  popq %r10\n"
+  "  popq %r9\n"
+  "  popq %r8\n"
+  "  popq %rdi\n"
+  "  popq %rsi\n"
+  "  popq %rdx\n"
+  "  popq %rcx\n"
+  "  popfq\n"
+  "  ret\n"
+  ".size dynamic_tls_resolver, .-dynamic_tls_resolver\n"
+  ".balign 16\n"
+  ".hidden tlsdesc_resolver_unresolved_weak\n"
+  ".type tlsdesc_resolver_unresolved_weak, @function\n"
+  "tlsdesc_resolver_unresolved_weak:\n"
+  "  pushfq\n"
+  "  movq 8(%rax), %rax\n"
+  "  subq %fs:0, %rax\n"
+  "  popfq\n"
+  "  ret\n"
+  ".size tlsdesc_resolver_unresolved_weak, .-tlsdesc_resolver_unresolved_weak\n"
+);
+#elif defined(__i386__)
+extern ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+extern ElfW(Addr) tlsdesc_resolver_unresolved_weak(ElfW(Addr) *desc) __attribute__((visibility("hidden")));
+__asm__(
+  ".text\n"
+  ".balign 16\n"
+  ".hidden dynamic_tls_resolver\n"
+  ".type dynamic_tls_resolver, @function\n"
+  "dynamic_tls_resolver:\n"
+  "  pushl %ebp\n"
+  "  movl %esp, %ebp\n"
+  "  pushfl\n"
+  "  pushl %ecx\n"
+  "  pushl %edx\n"
+  "  andl $-16, %esp\n"
+#ifdef __SSE__
+  "  subl $128, %esp\n"
+  "  movdqa %xmm0, 0(%esp)\n"
+  "  movdqa %xmm1, 16(%esp)\n"
+  "  movdqa %xmm2, 32(%esp)\n"
+  "  movdqa %xmm3, 48(%esp)\n"
+  "  movdqa %xmm4, 64(%esp)\n"
+  "  movdqa %xmm5, 80(%esp)\n"
+  "  movdqa %xmm6, 96(%esp)\n"
+  "  movdqa %xmm7, 112(%esp)\n"
+#endif
+  "  subl $12, %esp\n"
+  "  pushl %eax\n"
+  "  call csoloader_dynamic_tls_resolver_impl\n"
+  "  addl $16, %esp\n"
+#ifdef __SSE__
+  "  movdqa 0(%esp), %xmm0\n"
+  "  movdqa 16(%esp), %xmm1\n"
+  "  movdqa 32(%esp), %xmm2\n"
+  "  movdqa 48(%esp), %xmm3\n"
+  "  movdqa 64(%esp), %xmm4\n"
+  "  movdqa 80(%esp), %xmm5\n"
+  "  movdqa 96(%esp), %xmm6\n"
+  "  movdqa 112(%esp), %xmm7\n"
+  "  addl $128, %esp\n"
+#endif
+  "  leal -12(%ebp), %esp\n"
+  "  popl %edx\n"
+  "  popl %ecx\n"
+  "  popfl\n"
+  "  popl %ebp\n"
+  "  ret\n"
+  ".size dynamic_tls_resolver, .-dynamic_tls_resolver\n"
+  ".balign 16\n"
+  ".hidden tlsdesc_resolver_unresolved_weak\n"
+  ".type tlsdesc_resolver_unresolved_weak, @function\n"
+  "tlsdesc_resolver_unresolved_weak:\n"
+  "  pushfl\n"
+  "  movl 4(%eax), %eax\n"
+  "  subl %gs:0, %eax\n"
+  "  popfl\n"
+  "  ret\n"
+  ".size tlsdesc_resolver_unresolved_weak, .-tlsdesc_resolver_unresolved_weak\n"
+);
+#else
+static ElfW(Addr) dynamic_tls_resolver(ElfW(Addr) *desc) {
+  return csoloader_dynamic_tls_resolver_impl(desc);
+}
+
 static ElfW(Addr) tlsdesc_resolver_unresolved_weak(ElfW(Addr) *desc) {
   ElfW(Addr) addend = desc[1];
   ElfW(Addr) tpidr = _linker_get_tpidr();
-  ElfW(Addr) result = addend - tpidr;
-
-  LOGD("Resolver for unresolved weak: addend=%zu, tpidr=0x%lx, returning=0x%lx", (size_t)addend, (unsigned long)tpidr, (unsigned long)result);
-
-  return result;
+  return addend - tpidr;
 }
+#endif
 
 static bool _linker_process_unified_relocation(struct linker *linker, struct loaded_dep *dep, struct _linker_unified_r *r, ElfW(Addr) load_bias, ElfW(Sym) *dynsym, char *dynstr, bool is_rela) {
   ElfW(Addr) *target_addr = (ElfW(Addr) *)(load_bias + r->r_offset);

@@ -431,6 +431,24 @@ bool unregister_custom_library_for_backtrace(struct csoloader_elf *img) {
   return false;
 }
 
+/* INFO: Drop loader tracking for a persistent (abandoned) library while leaving
+           its .eh_frame registered in system libunwind so C++ exceptions keep working. */
+bool detach_custom_library_for_backtrace(struct csoloader_elf *img) {
+  pthread_mutex_lock(&g_custom_libs_mutex);
+
+  for (int i = 0; i < MAX_CUSTOM_LIBS; i++) {
+    if (!g_custom_libs[i].in_use || g_custom_libs[i].img != img) continue;
+
+    memset(&g_custom_libs[i], 0, sizeof(struct custom_lib_info));
+    pthread_mutex_unlock(&g_custom_libs_mutex);
+    return true;
+  }
+
+  pthread_mutex_unlock(&g_custom_libs_mutex);
+
+  return false;
+}
+
 void register_eh_frame_for_library(struct csoloader_elf *img) {
   #ifdef __arm__
     (void)img; (void)locate_eh_frame_ptr;
