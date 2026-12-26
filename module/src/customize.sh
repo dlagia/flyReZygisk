@@ -77,29 +77,8 @@ chmod +x "$MODPATH/uninstall.sh"
 
 mv "$TMPDIR/sepolicy.rule" "$MODPATH"
 
-mkdir -p "$MODPATH/bin" "$MODPATH/webroot"
-
-ui_print "- Extracting webroot"
-rm -rf "$TMPDIR/.vunzip/webroot"
-unzip -o "$ZIPFILE" "webroot/*" -d "$TMPDIR/.vunzip" >&2 || abort "! Failed to extract webroot"
-[ -d "$TMPDIR/.vunzip/webroot" ] || abort_verify "webroot directory missing"
-WEBROOT_LIST="$TMPDIR/.vunzip/.webroot_files"
-find "$TMPDIR/.vunzip/webroot" -type f ! -name '*.sha256' > "$WEBROOT_LIST"
-WEBROOT_COUNT=0
-while IFS= read -r wf; do
-  [ -n "$wf" ] || continue
-  [ -f "$wf.sha256" ] || abort_verify "${wf#$TMPDIR/.vunzip/}.sha256 not exists"
-  (printf '%s  %s\n' "$(cat "$wf.sha256")" "$wf" | sha256sum -c -s -) || abort_verify "Failed to verify ${wf#$TMPDIR/.vunzip/}"
-  rm -f "$wf.sha256"
-  WEBROOT_COUNT=$((WEBROOT_COUNT + 1))
-done < "$WEBROOT_LIST"
-rm -f "$WEBROOT_LIST"
-[ "$WEBROOT_COUNT" -gt 0 ] || abort_verify "webroot has no verifiable files"
+mkdir -p "$MODPATH/bin"
 rm -rf "$MODPATH/webroot"
-mkdir -p "$MODPATH/webroot"
-cp -rf "$TMPDIR/.vunzip/webroot/." "$MODPATH/webroot/" || abort "! Failed to install webroot"
-rm -rf "$TMPDIR/.vunzip/webroot"
-ui_print "- Verified webroot ($WEBROOT_COUNT files)"
 
 # INFO: Utilize the one with the biggest output, as some devices with Tango have the full list
 #         in ro.product.cpu.abilist but others only have a subset there, and the full list in
@@ -204,7 +183,6 @@ fi
 
 ui_print "- Setting permissions"
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
-set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 
 if [ "$SUPPORTS_32BIT" = true ]; then
   set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0

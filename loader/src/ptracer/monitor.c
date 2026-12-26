@@ -25,8 +25,6 @@
 #define SOCKET_NAME "init_monitor"
 #define MODULE_PROP_PATH "/data/adb/modules/rezygisk/module.prop"
 #define MODULE_PROP_TMP "/data/adb/modules/rezygisk/module.prop.tmp"
-#define STATE_JSON_PATH TMP_PATH "/state.json"
-#define STATE_JSON_TMP TMP_PATH "/state.json.tmp"
 
 #define STOPPED_WITH(sig, event) (WIFSTOPPED(sigchld_status) && (sigchld_status >> 8 == ((sig) | ((event) << 8))))
 
@@ -968,26 +966,6 @@ static void append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
   }
 }
 
-static void write_json_escaped(FILE *fp, const char *s) {
-  fputc('"', fp);
-  if (s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-      switch (*p) {
-        case '"':  fputs("\\\"", fp); break;
-        case '\\': fputs("\\\\", fp); break;
-        case '\n': fputs("\\n", fp); break;
-        case '\r': fputs("\\r", fp); break;
-        case '\t': fputs("\\t", fp); break;
-        default:
-          if (*p < 0x20) fprintf(fp, "\\u%04x", *p);
-          else fputc(*p, fp);
-          break;
-      }
-    }
-  }
-  fputc('"', fp);
-}
-
 #define WRITE_STATUS_ABI(suffix)                                                            \
   if (status##suffix.supported) {                                                           \
     append_fmt(status_text, sizeof(status_text), &pos, ", ReZygisk " #suffix "-bit: ");     \
@@ -1071,97 +1049,6 @@ static bool update_status(const char *message) {
   fprintf(prop, "%s[%s] %s", pre_section, status_text, post_section);
   if (!commit_tmp_file(prop, MODULE_PROP_TMP, MODULE_PROP_PATH, 0644)) {
     return false;
-  }
-
-  if (environment_information64.root_impl || environment_information32.root_impl) {
-    FILE *json = fopen(STATE_JSON_TMP, "w");
-    if (json == NULL) {
-      PLOGE("failed to open state.json.tmp");
-
-      return false;
-    }
-
-    const char *root_str = environment_information64.root_impl ? environment_information64.root_impl : environment_information32.root_impl;
-
-    fprintf(json, "{\n  \"root\": ");
-    write_json_escaped(json, root_str);
-    fprintf(json, ",\n");
-
-    fprintf(json, "  \"monitor\": {\n");
-    fprintf(json, "    \"state\": \"%d\"", tracing_state);
-    if (monitor_stop_reason) {
-      fprintf(json, ",\n    \"reason\": ");
-      write_json_escaped(json, monitor_stop_reason);
-      fprintf(json, "\n");
-    } else {
-      fprintf(json, "\n");
-    }
-
-    if (status64.supported || status32.supported)
-      fprintf(json, "  },\n");
-    else
-      fprintf(json, "  }\n");
-
-    if (status64.supported || status32.supported) {
-      fprintf(json, "  \"rezygiskd\": {\n");
-      if (status64.supported) {
-        fprintf(json, "    \"64\": {\n");
-        fprintf(json, "      \"state\": %d,\n", status64.daemon_running ? 1 : 0);
-        if (status64.daemon_error_info) {
-          fprintf(json, "      \"reason\": ");
-          write_json_escaped(json, status64.daemon_error_info);
-          fprintf(json, ",\n");
-        }
-        fprintf(json, "      \"modules\": [");
-
-        if (environment_information64.modules) {
-          for (uint32_t i = 0; i < environment_information64.modules_len; i++) {
-            if (i > 0) fprintf(json, ", ");
-            write_json_escaped(json, environment_information64.modules[i]);
-          }
-        }
-
-        fprintf(json, "]\n    }%s\n", status32.supported ? "," : "");
-      }
-
-      if (status32.supported) {
-        fprintf(json, "    \"32\": {\n");
-        fprintf(json, "      \"state\": %d,\n", status32.daemon_running ? 1 : 0);
-        if (status32.daemon_error_info) {
-          fprintf(json, "      \"reason\": ");
-          write_json_escaped(json, status32.daemon_error_info);
-          fprintf(json, ",\n");
-        }
-        fprintf(json, "      \"modules\": [");
-
-        if (environment_information32.modules) {
-          for (uint32_t i = 0; i < environment_information32.modules_len; i++) {
-            if (i > 0) fprintf(json, ", ");
-            write_json_escaped(json, environment_information32.modules[i]);
-          }
-        }
-
-        fprintf(json, "]\n    }\n");
-      }
-
-      fprintf(json, "  },\n");
-
-      fprintf(json, "  \"zygote\": {\n");
-      if (status64.supported) {
-        fprintf(json, "    \"64\": %d%s\n", status64.zygote_injected ? 1 : 0, status32.supported ? "," : "");
-      }
-      if (status32.supported) {
-        fprintf(json, "    \"32\": %d\n", status32.zygote_injected ? 1 : 0);
-      }
-      fprintf(json, "  }\n");
-    }
-
-    fprintf(json, "}\n");
-    commit_tmp_file(json, STATE_JSON_TMP, STATE_JSON_PATH, 0600);
-  } else {
-    if (remove(STATE_JSON_PATH) == -1 && errno != ENOENT) {
-      PLOGE("failed to remove state.json");
-    }
   }
 
   LOGI("status updated: %s", status_text);
