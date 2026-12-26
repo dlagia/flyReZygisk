@@ -92,6 +92,7 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
 
 	@echo "Copying webroot..."
 	@cp -r webroot $(MODULE_OUT)/webroot
+	@chmod -R u+rwX,go+rX,go-w $(MODULE_OUT)/webroot
 
 	@if [ -f module/private_key ]; then                                             \
 		echo "Signing module...";                                                   \

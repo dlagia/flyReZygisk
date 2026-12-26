@@ -4,14 +4,26 @@ import { setThemeData, themeList } from './themes/main.js'
 import { setLight } from './themes/light.js'
 import { loadPage } from './pages/pageLoader.js'
 
+function safeGetStorage(key) {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
 /* INFO: This sets the default theme to system if not set */
-let sys_theme = localStorage.getItem('/ReZygisk/theme')
+let sys_theme = safeGetStorage('/ReZygisk/theme')
 if (!sys_theme || !Object.prototype.hasOwnProperty.call(themeList, sys_theme)) {
-  sys_theme = setThemeData('system')
+  try {
+    sys_theme = setThemeData('system')
+  } catch {
+    sys_theme = 'system'
+  }
 }
 themeList[sys_theme](true)
 
-const savedLang = localStorage.getItem('/ReZygisk/language') || localStorage.getItem('/TreatWheel/language') || ''
+const savedLang = safeGetStorage('/ReZygisk/language') || safeGetStorage('/TreatWheel/language') || ''
 const mainHtml = document.getElementById('main_html')
 if (mainHtml) {
   mainHtml.setAttribute('dir', savedLang.includes('ar_') ? 'rtl' : 'ltr')
@@ -19,7 +31,7 @@ if (mainHtml) {
 
 let ConfigState = {}
 try {
-  ConfigState = JSON.parse(localStorage.getItem('/ReZygisk/webui_config') || '{}') || {}
+  ConfigState = JSON.parse(safeGetStorage('/ReZygisk/webui_config') || '{}') || {}
 } catch {
   ConfigState = {}
 }

@@ -26,9 +26,19 @@ function setCssMedia(pageId, media) {
 }
 
 function getSavedLanguage() {
-  return localStorage.getItem(`/${moduleName}/language`) ||
-         localStorage.getItem(`/${legacyModuleName}/language`) ||
-         'en_US'
+  try {
+    return localStorage.getItem(`/${moduleName}/language`) ||
+           localStorage.getItem(`/${legacyModuleName}/language`) ||
+           'en_US'
+  } catch {
+    return 'en_US'
+  }
+}
+
+function hideLoadingScreen() {
+  window.__rzBooted = true
+  const el = document.getElementById('loading_screen')
+  if (el) el.style.display = 'none'
 }
 
 export const allMainPages = [
@@ -243,11 +253,7 @@ async function loadPages() {
     }
     rawPageHTML[page] = pageHTML
 
-    const pageJSScripts = await getPageScripts(page)
-    if (pageJSScripts === false) {
-      toast(`Error while loading ${page} scripts`)
-      return
-    }
+    const pageJSScripts = await getPageScripts(page) || ''
 
     const pageContent = document.getElementById('page_content')
     const pageSpecificContent = document.createElement('div')
@@ -286,12 +292,13 @@ async function loadPages() {
       first.parentNode.insertBefore(jsCode, first)
     })
 
-    try {
-      const module = await importPageJS(page)
-      if (module.loadOnce) await module.loadOnce()
-    } catch (err) {
-      console.error(`Failed loading JS module for ${page}:`, err)
-    }
+    /* INFO: Pre-warm page modules in the background so slow exec() in secondary pages
+               (e.g. language list) never blocks initial Home rendering. */
+    importPageJS(page)
+      .then((module) => (module.loadOnce ? module.loadOnce() : null))
+      .catch((err) => {
+        console.error(`Failed loading JS module for ${page}:`, err)
+      })
   }))
 }
 
@@ -374,6 +381,10 @@ export async function loadPage(pageId, fromPopstate = false) {
     /* INFO: Main-to-main transitions switch CSS at animation midpoint to avoid style conflicts. */
     const isMainToMain = currentPage && !currentIsMiniPage && !targetIsMiniPage
     const pageSpecificContent = document.getElementById(`${pageId}_content`)
+    if (!pageSpecificContent) {
+      toast(`Failed to load ${pageId} view.`)
+      return false
+    }
     const targetNeedsRevert = isHTMLUnused(pageSpecificContent, pageId)
 
     if (targetNeedsRevert) revertHTMLUnuse(pageSpecificContent, pageId)
@@ -629,16 +640,25 @@ export function getStrings(pageId, forceDefault = false) {
 }
 
 export function setLanguage(langId) {
-  localStorage.setItem(`/${moduleName}/language`, langId)
+  try {
+    localStorage.setItem(`/${moduleName}/language`, langId)
+  } catch {
+    /* Ignore storage errors on restricted WebViews */
+  }
 
   sufferedUpdate.length = 0
 }
 
 (async () => {
-  await loadPages()
-
-  loadPage('home')
-  loadNavbar()
+  try {
+    await loadPages()
+    await loadPage('home')
+    loadNavbar()
+  } catch (err) {
+    console.error('WebUI boot failed:', err)
+  } finally {
+    hideLoadingScreen()
+  }
 })()
 
 window.addEventListener('error', function (event) {

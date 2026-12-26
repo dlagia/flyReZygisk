@@ -96,7 +96,9 @@ done < "$WEBROOT_LIST"
 rm -f "$WEBROOT_LIST"
 [ "$WEBROOT_COUNT" -gt 0 ] || abort_verify "webroot has no verifiable files"
 rm -rf "$MODPATH/webroot"
-mv "$TMPDIR/.vunzip/webroot" "$MODPATH/webroot"
+mkdir -p "$MODPATH/webroot"
+cp -rf "$TMPDIR/.vunzip/webroot/." "$MODPATH/webroot/" || abort "! Failed to install webroot"
+rm -rf "$TMPDIR/.vunzip/webroot"
 ui_print "- Verified webroot ($WEBROOT_COUNT files)"
 
 # INFO: Utilize the one with the biggest output, as some devices with Tango have the full list
@@ -202,6 +204,7 @@ fi
 
 ui_print "- Setting permissions"
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
+set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 
 if [ "$SUPPORTS_32BIT" = true ]; then
   set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0

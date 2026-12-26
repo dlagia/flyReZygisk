@@ -20,21 +20,36 @@ export function exec(command, options) {
   return new Promise((resolve, reject) => {
     // Generate a unique callback function name
     const callbackFuncName = getUniqueCallbackName("exec");
-
-    // Define the success callback function
-    window[callbackFuncName] = (errno, stdout, stderr) => {
-      resolve({ errno, stdout, stderr });
-      cleanup(callbackFuncName);
-    };
+    let settled = false;
 
     function cleanup(successName) {
       delete window[successName];
     }
 
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup(callbackFuncName);
+      resolve({ errno: 124, stdout: "", stderr: "exec timeout" });
+    }, 10000);
+
+    // Define the success callback function
+    window[callbackFuncName] = (errno, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ errno, stdout, stderr });
+      cleanup(callbackFuncName);
+    };
+
     try {
       ksu.exec(command, JSON.stringify(options), callbackFuncName);
     } catch (error) {
-      reject(error);
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      }
       cleanup(callbackFuncName);
     }
   });
@@ -124,13 +139,17 @@ export function spawn(command, args, options) {
 
 export function fullScreen(isFullScreen) {
   /* INFO: Assume this is a computer for ReZygisk testing */
-  if (typeof ksu === "undefined") return;
+  if (typeof ksu === "undefined" || typeof ksu.fullScreen !== "function") return;
 
-  ksu.fullScreen(isFullScreen);
+  try {
+    ksu.fullScreen(isFullScreen);
+  } catch {
+    /* Ignore unsupported WebUI hosts */
+  }
 }
 
 export function toast(message) {
   /* INFO: Assume this is a computer for ReZygisk testing */
   if (typeof ksu === "undefined") alert(message);
-  else ksu.toast(message);
+  else if (typeof ksu.toast === "function") ksu.toast(message);
 }

@@ -8,9 +8,23 @@ let rzState = {
   expectedWorking: 0
 }
 
+function _hideLoadingScreen() {
+  window.__rzBooted = true
+  const el = document.getElementById('loading_screen')
+  if (el) el.style.display = 'none'
+}
+
+async function _safeExec(cmd) {
+  try {
+    return await exec(cmd)
+  } catch {
+    return { errno: 1, stdout: '', stderr: '' }
+  }
+}
+
 async function _getReZygiskState() {
-  let stateCmd = await exec('/system/bin/cat /data/adb/rezygisk/state.json')
-  if (stateCmd.errno !== 0) {
+  const stateCmd = await _safeExec('/system/bin/cat /data/adb/rezygisk/state.json')
+  if (!stateCmd || stateCmd.errno !== 0) {
     toast('Error getting state of ReZygisk!')
 
     return;
@@ -25,8 +39,8 @@ async function _getReZygiskState() {
 }
 
 async function _getVersion() {
-  let moduleProp = await exec('cat /data/adb/modules/rezygisk/module.prop')
-  if (moduleProp.errno !== 0) {
+  const moduleProp = await _safeExec('cat /data/adb/modules/rezygisk/module.prop')
+  if (!moduleProp || moduleProp.errno !== 0) {
     toast('Error getting state of ReZygisk!')
 
     return '???'
@@ -41,8 +55,8 @@ async function _getVersion() {
 }
 
 async function _getKernelString() {
-  const unameCmd = await exec('/system/bin/uname -r')
-  if (unameCmd.errno !== 0) {
+  const unameCmd = await _safeExec('/system/bin/uname -r')
+  if (!unameCmd || unameCmd.errno !== 0) {
     toast('Error getting kernel version!')
     return '???'
   }
@@ -55,8 +69,8 @@ async function _getKernelString() {
 }
 
 async function _getAndroidVersion() {
-  const androidVersionCmd = await exec('/system/bin/getprop ro.build.version.release')
-  if (androidVersionCmd.errno !== 0) {
+  const androidVersionCmd = await _safeExec('/system/bin/getprop ro.build.version.release')
+  if (!androidVersionCmd || androidVersionCmd.errno !== 0) {
     toast('Error getting android version!')
     return '???'
   }
@@ -96,7 +110,7 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
     rz_icon_state.innerHTML = '<img class="brightc" src="assets/mark.svg">'
     zygote_class.style.display = 'none'
     /* INFO: This hides the throbber screen */
-    loading_screen.style.display = 'none'
+    _hideLoadingScreen()
     return;
   }
 
@@ -168,11 +182,13 @@ export async function loadOnce() {
 }
 
 export async function loadOnceView() {
-  const version = await _getVersion()
-  const kernel = await _getKernelString()
-  const android = await _getAndroidVersion()
-  const ReZygiskState = await _getReZygiskState()
-  const strings = await getStrings('home')
+  const [version, kernel, android, ReZygiskState, strings] = await Promise.all([
+    _getVersion(),
+    _getKernelString(),
+    _getAndroidVersion(),
+    _getReZygiskState(),
+    getStrings('home')
+  ])
 
   const versionEl = document.getElementById('version_code')
   const kernelEl = document.getElementById('kernel_version_div')
@@ -191,7 +207,7 @@ export async function loadOnceView() {
   await _updateDynamicElement(true, ReZygiskState, strings)
 
   /* INFO: This hides the throbber screen */
-  loading_screen.style.display = 'none'
+  _hideLoadingScreen()
 }
 
 export async function onceViewAfterUpdate() {
